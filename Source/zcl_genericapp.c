@@ -153,12 +153,44 @@ static uint32 waterMeter_LastMeterReportMs;
 static uint8  waterMeter_MeterReportPending;
 static uint8  waterMeter_MeterTransSeq;
 
-/* Pulse capture state (volatile: the ISR modifies the mask). */
+/* Pulse capture state. The ISR only sets a per-channel bit in the mask;
+ * every state transition happens in the ZCL task.
+ */
 static volatile uint8 waterMeter_IsrMask;
-static uint8 waterMeter_DebounceMask;
-static uint8 waterMeter_ReleaseMask;
-static uint8 waterMeter_ReleaseTicks[WATER_NUM_CHANNELS];
-static uint8 waterMeter_PairReleaseTicks;
+
+typedef enum
+{
+  WATER_STATE_ARMED = 0,   /* interrupt enabled, waiting for a falling edge */
+  WATER_STATE_CONFIRM,     /* 2 ms sampling of a closed contact */
+  WATER_STATE_RELEASE      /* waiting for the contact to open */
+} waterMeter_State_t;
+
+static uint8  waterMeter_State[WATER_NUM_CHANNELS];
+static uint16 waterMeter_CloseShift[WATER_NUM_CHANNELS];
+static uint16 waterMeter_ConfirmSamples[WATER_NUM_CHANNELS];
+static uint8  waterMeter_ReleaseHigh[WATER_NUM_CHANNELS];
+static uint32 waterMeter_ReleaseStartMs[WATER_NUM_CHANNELS];
+static uint32 waterMeter_ReleaseNextMs[WATER_NUM_CHANNELS];
+static uint8  waterMeter_ConfirmTimerActive;
+static uint8  waterMeter_PairReleaseTicks;
+
+/* Temporary field diagnostics. RAM only: never written to NV and never
+ * reported over Zigbee. Inspect them with the IAR debugger while tuning.
+ *
+ *   IsrCount[ch]          falling edges seen by the pin ISR
+ *   RejectCount[ch]       closures rejected inside the confirm window
+ *   ReleaseResetCount[ch] HIGH streaks broken by a LOW sample
+ *   BootClosedCount       boots with a closed contact (not counted)
+ *   LastConfirmMs[ch]     last confirm window, ms
+ *   MaxConfirmMs[ch]      worst confirm window, ms
+ */
+static volatile uint16 waterMeter_IsrCount[WATER_NUM_CHANNELS];
+static volatile uint16 waterMeter_RejectCount[WATER_NUM_CHANNELS];
+static volatile uint16 waterMeter_ReleaseResetCount[WATER_NUM_CHANNELS];
+static uint16 waterMeter_BootClosedCount;
+static uint32 waterMeter_ConfirmStartMs[WATER_NUM_CHANNELS];
+static volatile uint16 waterMeter_LastConfirmMs[WATER_NUM_CHANNELS];
+static volatile uint16 waterMeter_MaxConfirmMs[WATER_NUM_CHANNELS];
 
 /* NV bookkeeping. */
 static uint8  waterMeter_NvDirty;
@@ -219,8 +251,17 @@ static void waterMeter_SleepHoldInit( void );
 static void waterMeter_SleepHoldUpdate( void );
 static void waterMeter_MeasureBattery( void );
 static void waterMeter_CountPulse( uint8 channel );
-static void waterMeter_ProcessDebounce( void );
+static uint8 waterMeter_PinIsLow( uint8 channel );
+static void waterMeter_EnablePinIrq( uint8 channel );
+static void waterMeter_DisablePinIrq( uint8 channel );
+static void waterMeter_ClearPinFlag( uint8 channel );
+static uint8 waterMeter_TryArmChannel( uint8 channel );
+static void waterMeter_StartConfirmTimer( void );
+static void waterMeter_ScheduleReleaseTimer( void );
+static uint32 waterMeter_ReleasePeriodMs( uint8 channel, uint32 now );
+static void waterMeter_ProcessConfirm( void );
 static void waterMeter_ProcessRelease( void );
+static void waterMeter_ProcessReleaseSample( uint8 channel, uint32 now );
 static void waterMeter_ProcessPairButton( void );
 static void waterMeter_ProcessPairRelease( void );
 static void zclGenericApp_StartPairing( void );
@@ -762,6 +803,9 @@ static void waterMeter_ReportCfgMigrate( void )
  */
 void zclGenericApp_Init( byte task_id )
 {
+  uint8 channel;
+  uint8 startConfirm = FALSE;
+
   zclGenericApp_TaskID = task_id;
 
   /* Simple Metering attribute defaults. The summation values themselves
@@ -824,15 +868,34 @@ void zclGenericApp_Init( byte task_id )
   bdb_RegisterTouchlinkTargetEnableCB( zclGenericApp_ProcessTouchlinkTargetEnable );
 #endif
 
-  /* A reed switch that is already closed at boot counts as one pulse. */
-  if ( WATER_COLD_IS_LOW() )
+  /* A contact that is already closed at boot is NOT counted: no falling
+   * edge was observed and the same closure may already have been counted
+   * before the reset. Enter the release state and arm the channel only
+   * after five confirmed HIGH samples.
+   */
+  for ( channel = 0; channel < WATER_NUM_CHANNELS; channel++ )
   {
-    waterMeter_CountPulse( WATER_CH_COLD );
+    if ( waterMeter_PinIsLow( channel ) )
+    {
+      waterMeter_BootClosedCount++;
+      waterMeter_State[channel] = WATER_STATE_RELEASE;
+      waterMeter_ReleaseHigh[channel] = 0;
+      waterMeter_ReleaseStartMs[channel] = osal_GetSystemClock();
+      waterMeter_ReleaseNextMs[channel] =
+        waterMeter_ReleaseStartMs[channel] + WATER_RELEASE_POLL_MS;
+    }
+    else if ( waterMeter_TryArmChannel( channel ) )
+    {
+      startConfirm = TRUE;
+    }
   }
-  if ( WATER_HOT_IS_LOW() )
+
+  if ( startConfirm )
   {
-    waterMeter_CountPulse( WATER_CH_HOT );
+    waterMeter_StartConfirmTimer();
   }
+
+  waterMeter_ScheduleReleaseTimer();
 
 #ifdef BDB_REPORTING
   /* Default reporting for the Analog Input PresentValue of both channels.
@@ -938,13 +1001,236 @@ static void waterMeter_GpioInit( void )
   P0IF = 0;
   P1IF = 0;
 
-  /* Enable pin interrupts and the CPU port interrupt masks. */
-  P0IEN |= (WATER_COLD_PIN_BV | WATER_PAIR_PIN_BV);
-  P1IEN |= WATER_HOT_PIN_BV;
+  /* The CPU port interrupt masks stay enabled, but the pulse pins are
+   * deliberately left disabled. zclGenericApp_Init() arms them after it
+   * has examined the contact level: a contact that is already closed at
+   * boot is not a confirmed pulse and must not be counted.
+   */
+  P0IEN |= WATER_PAIR_PIN_BV;
   IEN1 |= BV(5);   /* P0IE */
   IEN2 |= BV(4);   /* P1IE */
 
   HAL_EXIT_CRITICAL_SECTION( intState );
+}
+
+/*********************************************************************
+ * @fn      waterMeter_PinIsLow
+ *
+ * @brief   Read the level of a pulse input channel.
+ */
+static uint8 waterMeter_PinIsLow( uint8 channel )
+{
+  if ( channel == WATER_CH_COLD )
+  {
+    return WATER_COLD_IS_LOW();
+  }
+
+  return WATER_HOT_IS_LOW();
+}
+
+/*********************************************************************
+ * @fn      waterMeter_EnablePinIrq
+ *
+ * @brief   Enable the falling-edge interrupt of one pulse input.
+ */
+static void waterMeter_EnablePinIrq( uint8 channel )
+{
+  if ( channel == WATER_CH_COLD )
+  {
+    P0IEN |= WATER_COLD_PIN_BV;
+  }
+  else
+  {
+    P1IEN |= WATER_HOT_PIN_BV;
+  }
+}
+
+/*********************************************************************
+ * @fn      waterMeter_DisablePinIrq
+ *
+ * @brief   Disable the falling-edge interrupt of one pulse input.
+ */
+static void waterMeter_DisablePinIrq( uint8 channel )
+{
+  if ( channel == WATER_CH_COLD )
+  {
+    P0IEN &= (uint8)~WATER_COLD_PIN_BV;
+  }
+  else
+  {
+    P1IEN &= (uint8)~WATER_HOT_PIN_BV;
+  }
+}
+
+/*********************************************************************
+ * @fn      waterMeter_ClearPinFlag
+ *
+ * @brief   Clear only this channel's port interrupt flag. Other pins on
+ *          the same port are left untouched.
+ */
+static void waterMeter_ClearPinFlag( uint8 channel )
+{
+  if ( channel == WATER_CH_COLD )
+  {
+    P0IFG &= (uint8)~WATER_COLD_PIN_BV;
+  }
+  else
+  {
+    P1IFG &= (uint8)~WATER_HOT_PIN_BV;
+  }
+}
+
+/*********************************************************************
+ * @fn      waterMeter_TryArmChannel
+ *
+ * @brief   Re-arm a channel after five HIGH samples. The whole
+ *          clear/check/enable/recheck sequence runs with interrupts
+ *          disabled, so an edge cannot slip between the steps and the
+ *          channel can enter CONFIRM through exactly one path.
+ *
+ * @return  TRUE when a new closure was detected and CONFIRM was started.
+ */
+static uint8 waterMeter_TryArmChannel( uint8 channel )
+{
+  halIntState_t intState;
+  uint8 startConfirm = FALSE;
+
+  HAL_ENTER_CRITICAL_SECTION( intState );
+
+  if ( !waterMeter_PinIsLow( channel ) )
+  {
+    waterMeter_ClearPinFlag( channel );
+    waterMeter_State[channel] = WATER_STATE_ARMED;
+    waterMeter_EnablePinIrq( channel );
+
+    /* A falling edge may have happened between the level check and the
+     * interrupt enable. Interrupts are still disabled here, so the
+     * outcome is unambiguous: if the pin is low now, treat it as a new
+     * closure instead of losing the pulse.
+     */
+    if ( waterMeter_PinIsLow( channel ) )
+    {
+      waterMeter_DisablePinIrq( channel );
+      waterMeter_ClearPinFlag( channel );
+      waterMeter_State[channel] = WATER_STATE_CONFIRM;
+      waterMeter_CloseShift[channel] = 0;
+      waterMeter_ConfirmSamples[channel] = 0;
+      waterMeter_ConfirmStartMs[channel] = osal_GetSystemClock();
+      startConfirm = TRUE;
+    }
+    else
+    {
+      /* Drop an edge that already returned high: it is a glitch, not a
+       * pulse, and must not cost a 250 ms confirmation window. */
+      waterMeter_ClearPinFlag( channel );
+    }
+  }
+
+  HAL_EXIT_CRITICAL_SECTION( intState );
+
+  return startConfirm;
+}
+
+/*********************************************************************
+ * @fn      waterMeter_StartConfirmTimer
+ *
+ * @brief   Start the 2 ms confirmation timer if any channel needs it.
+ *          The timer is never restarted while it is already pending, so
+ *          a second channel cannot delay the first one.
+ */
+static void waterMeter_StartConfirmTimer( void )
+{
+  uint8 channel;
+  uint8 needed = FALSE;
+
+  for ( channel = 0; channel < WATER_NUM_CHANNELS; channel++ )
+  {
+    if ( waterMeter_State[channel] == WATER_STATE_CONFIRM )
+    {
+      needed = TRUE;
+      break;
+    }
+  }
+
+  if ( needed && !waterMeter_ConfirmTimerActive )
+  {
+    waterMeter_ConfirmTimerActive = 1;
+    osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_PULSE_CHECK,
+                        WATER_CONFIRM_SAMPLE_MS );
+  }
+}
+
+/*********************************************************************
+ * @fn      waterMeter_ScheduleReleaseTimer
+ *
+ * @brief   Arm the shared release timer for the earliest next check of
+ *          any channel. Per-channel deadlines keep the backoff
+ *          independent: a slow channel is sampled only when due, even
+ *          if the timer wakes earlier for the other channel.
+ */
+static void waterMeter_ScheduleReleaseTimer( void )
+{
+  uint32 now = osal_GetSystemClock();
+  uint32 minRemaining = 0;
+  uint8 any = FALSE;
+  uint8 channel;
+
+  for ( channel = 0; channel < WATER_NUM_CHANNELS; channel++ )
+  {
+    uint32 remaining;
+
+    if ( waterMeter_State[channel] != WATER_STATE_RELEASE )
+    {
+      continue;
+    }
+
+    remaining = (uint32)( waterMeter_ReleaseNextMs[channel] - now );
+    if ( (int32)remaining <= 0 )
+    {
+      remaining = 1;
+    }
+
+    if ( !any || (remaining < minRemaining) )
+    {
+      minRemaining = remaining;
+      any = TRUE;
+    }
+  }
+
+  if ( any )
+  {
+    osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_PULSE_RELEASE,
+                        minRemaining );
+  }
+}
+
+/*********************************************************************
+ * @fn      waterMeter_ReleasePeriodMs
+ *
+ * @brief   Polling period while waiting for the contact to open. The
+ *          backoff protects the battery against a stuck contact, and the
+ *          first HIGH sample immediately switches back to 10 ms.
+ */
+static uint32 waterMeter_ReleasePeriodMs( uint8 channel, uint32 now )
+{
+  uint32 elapsed = (uint32)( now - waterMeter_ReleaseStartMs[channel] );
+
+  if ( waterMeter_ReleaseHigh[channel] > 0 )
+  {
+    return WATER_RELEASE_FAST_MS;
+  }
+
+  if ( elapsed < WATER_RELEASE_SLOW_AFTER_MS )
+  {
+    return WATER_RELEASE_POLL_MS;
+  }
+
+  if ( elapsed < WATER_RELEASE_IDLE_AFTER_MS )
+  {
+    return WATER_RELEASE_SLOW_MS;
+  }
+
+  return WATER_RELEASE_IDLE_MS;
 }
 
 /*********************************************************************
@@ -961,8 +1247,9 @@ HAL_ISR_FUNCTION( zclGenericApp_P0Isr, P0INT_VECTOR )
     /* Clear only our own pin flag. */
     P0IFG &= (uint8)~WATER_COLD_PIN_BV;
 
-    /* Debounce before counting another edge. */
+    /* Disable the pin until this closure has been filtered. */
     P0IEN &= (uint8)~WATER_COLD_PIN_BV;
+    waterMeter_IsrCount[WATER_CH_COLD]++;
 
     waterMeter_IsrMask |= WATER_CH_COLD_BIT;
     osal_set_event( zclGenericApp_TaskID, WATER_EVT_PULSE_ISR );
@@ -996,8 +1283,9 @@ HAL_ISR_FUNCTION( zclGenericApp_P1Isr, P1INT_VECTOR )
     /* Clear only our own pin flag. */
     P1IFG &= (uint8)~WATER_HOT_PIN_BV;
 
-    /* Debounce before counting another edge. */
+    /* Disable the pin until this closure has been filtered. */
     P1IEN &= (uint8)~WATER_HOT_PIN_BV;
+    waterMeter_IsrCount[WATER_CH_HOT]++;
 
     waterMeter_IsrMask |= WATER_CH_HOT_BIT;
     osal_set_event( zclGenericApp_TaskID, WATER_EVT_PULSE_ISR );
@@ -1197,85 +1485,147 @@ static void waterMeter_CountPulse( uint8 channel )
 }
 
 /*********************************************************************
- * @fn      waterMeter_ProcessDebounce
+ * @fn      waterMeter_ProcessConfirm
  *
- * @brief   After the debounce interval, count the pulse if the input
- *          is still low, otherwise treat it as a glitch.
+ * @brief   Sample the contact level every 2 ms after a falling edge.
+ *          A pulse is confirmed by 16 consecutive LOW samples. A HIGH
+ *          sample restarts the 16-sample run; the whole window is
+ *          bounded by WATER_CONFIRM_MAX_SAMPLES.
  */
-static void waterMeter_ProcessDebounce( void )
+static void waterMeter_ProcessConfirm( void )
 {
-  uint8 mask = waterMeter_DebounceMask;
+  uint8 channel;
 
-  waterMeter_DebounceMask = 0;
-
-  if ( mask & WATER_CH_COLD_BIT )
+  for ( channel = 0; channel < WATER_NUM_CHANNELS; channel++ )
   {
-    if ( WATER_COLD_IS_LOW() )
+    uint16 windowMs;
+
+    if ( waterMeter_State[channel] != WATER_STATE_CONFIRM )
     {
-      waterMeter_CountPulse( WATER_CH_COLD );
-      waterMeter_ReleaseTicks[WATER_CH_COLD] = 0;
-      waterMeter_ReleaseMask |= WATER_CH_COLD_BIT;
+      continue;
+    }
+
+    if ( waterMeter_PinIsLow( channel ) )
+    {
+      waterMeter_CloseShift[channel] =
+        (uint16)( (waterMeter_CloseShift[channel] << 1) | 0x0001 );
+
+      if ( waterMeter_CloseShift[channel] == 0xFFFF )
+      {
+        uint32 now = osal_GetSystemClock();
+
+        waterMeter_CountPulse( channel );
+
+        windowMs = (uint16)( now - waterMeter_ConfirmStartMs[channel] );
+        waterMeter_LastConfirmMs[channel] = windowMs;
+        if ( windowMs > waterMeter_MaxConfirmMs[channel] )
+        {
+          waterMeter_MaxConfirmMs[channel] = windowMs;
+        }
+
+        waterMeter_State[channel] = WATER_STATE_RELEASE;
+        waterMeter_ReleaseHigh[channel] = 0;
+        waterMeter_ReleaseStartMs[channel] = now;
+        waterMeter_ReleaseNextMs[channel] = now + WATER_RELEASE_POLL_MS;
+        continue;
+      }
     }
     else
     {
-      P0IEN |= WATER_COLD_PIN_BV;
+      /* A HIGH sample breaks the consecutive-LOW sequence. */
+      waterMeter_CloseShift[channel] = 0;
     }
-  }
 
-  if ( mask & WATER_CH_HOT_BIT )
-  {
-    if ( WATER_HOT_IS_LOW() )
-    {
-      waterMeter_CountPulse( WATER_CH_HOT );
-      waterMeter_ReleaseTicks[WATER_CH_HOT] = 0;
-      waterMeter_ReleaseMask |= WATER_CH_HOT_BIT;
-    }
-    else
-    {
-      P1IEN |= WATER_HOT_PIN_BV;
-    }
-  }
+    waterMeter_ConfirmSamples[channel]++;
 
-  if ( waterMeter_ReleaseMask )
-  {
-    osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_PULSE_RELEASE, WATER_RELEASE_POLL_MS );
+    if ( waterMeter_ConfirmSamples[channel] >= WATER_CONFIRM_MAX_SAMPLES )
+    {
+      uint32 now = osal_GetSystemClock();
+
+      waterMeter_RejectCount[channel]++;
+
+      windowMs = (uint16)( now - waterMeter_ConfirmStartMs[channel] );
+      waterMeter_LastConfirmMs[channel] = windowMs;
+      if ( windowMs > waterMeter_MaxConfirmMs[channel] )
+      {
+        waterMeter_MaxConfirmMs[channel] = windowMs;
+      }
+
+      /* The closure was not stable: do not count it, but wait for a
+       * confirmed release before arming the channel again.
+       */
+      waterMeter_State[channel] = WATER_STATE_RELEASE;
+      waterMeter_ReleaseHigh[channel] = 0;
+      waterMeter_ReleaseStartMs[channel] = now;
+      waterMeter_ReleaseNextMs[channel] = now + WATER_RELEASE_POLL_MS;
+    }
   }
 }
 
 /*********************************************************************
  * @fn      waterMeter_ProcessRelease
  *
- * @brief   Wait for the reed switch to open, then re-enable the edge
- *          interrupt. A timeout prevents a stuck input from blocking
- *          the channel forever.
+ * @brief   Sample every channel whose per-channel deadline is due.
+ *          High samples are counted separately for each channel.
  */
 static void waterMeter_ProcessRelease( void )
 {
-  uint8 mask = waterMeter_ReleaseMask;
+  uint32 now = osal_GetSystemClock();
+  uint8 channel;
 
-  if ( mask & WATER_CH_COLD_BIT )
+  for ( channel = 0; channel < WATER_NUM_CHANNELS; channel++ )
   {
-    if ( (!WATER_COLD_IS_LOW()) ||
-         (++waterMeter_ReleaseTicks[WATER_CH_COLD] >= WATER_RELEASE_TIMEOUT_TICKS) )
+    if ( waterMeter_State[channel] != WATER_STATE_RELEASE )
     {
-      waterMeter_ReleaseMask &= (uint8)~WATER_CH_COLD_BIT;
-      P0IEN |= WATER_COLD_PIN_BV;
+      continue;
     }
+
+    if ( (int32)( now - waterMeter_ReleaseNextMs[channel] ) < 0 )
+    {
+      continue;
+    }
+
+    waterMeter_ProcessReleaseSample( channel, now );
+  }
+}
+
+/*********************************************************************
+ * @fn      waterMeter_ProcessReleaseSample
+ *
+ * @brief   One release sample for one channel. Five consecutive HIGH
+ *          samples re-arm the channel; a LOW sample resets the streak.
+ */
+static void waterMeter_ProcessReleaseSample( uint8 channel, uint32 now )
+{
+  if ( waterMeter_PinIsLow( channel ) )
+  {
+    if ( waterMeter_ReleaseHigh[channel] > 0 )
+    {
+      waterMeter_ReleaseResetCount[channel]++;
+    }
+
+    waterMeter_ReleaseHigh[channel] = 0;
+    waterMeter_ReleaseNextMs[channel] =
+      now + waterMeter_ReleasePeriodMs( channel, now );
+    return;
   }
 
-  if ( mask & WATER_CH_HOT_BIT )
+  waterMeter_ReleaseHigh[channel]++;
+
+  if ( waterMeter_ReleaseHigh[channel] < WATER_RELEASE_HIGH_SAMPLES )
   {
-    if ( (!WATER_HOT_IS_LOW()) ||
-         (++waterMeter_ReleaseTicks[WATER_CH_HOT] >= WATER_RELEASE_TIMEOUT_TICKS) )
-    {
-      waterMeter_ReleaseMask &= (uint8)~WATER_CH_HOT_BIT;
-      P1IEN |= WATER_HOT_PIN_BV;
-    }
+    /* First HIGH sample already switches the channel back to 10 ms. */
+    waterMeter_ReleaseNextMs[channel] = now + WATER_RELEASE_FAST_MS;
+    return;
   }
 
-  if ( waterMeter_ReleaseMask )
+  if ( !waterMeter_TryArmChannel( channel ) &&
+       (waterMeter_State[channel] == WATER_STATE_RELEASE) )
   {
-    osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_PULSE_RELEASE, WATER_RELEASE_POLL_MS );
+    /* The contact closed again instead of opening. */
+    waterMeter_ReleaseHigh[channel] = 0;
+    waterMeter_ReleaseNextMs[channel] =
+      now + waterMeter_ReleasePeriodMs( channel, now );
   }
 }
 
@@ -1681,34 +2031,57 @@ uint16 zclGenericApp_event_loop( uint8 task_id, uint16 events )
   }
 #endif
 
-  /* A falling edge was captured: start the debounce timer. */
+  /* A falling edge was captured: start the confirmation window. */
   if ( events & WATER_EVT_PULSE_ISR )
   {
     halIntState_t intState;
     uint8 mask;
+    uint8 channel;
 
     HAL_ENTER_CRITICAL_SECTION( intState );
     mask = waterMeter_IsrMask;
     waterMeter_IsrMask = 0;
     HAL_EXIT_CRITICAL_SECTION( intState );
 
-    waterMeter_DebounceMask |= mask;
-    osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_PULSE_CHECK, WATER_DEBOUNCE_MS );
+    for ( channel = 0; channel < WATER_NUM_CHANNELS; channel++ )
+    {
+      uint8 bit = ( channel == WATER_CH_COLD ) ?
+                  WATER_CH_COLD_BIT : WATER_CH_HOT_BIT;
+
+      if ( !(mask & bit) || (waterMeter_State[channel] != WATER_STATE_ARMED) )
+      {
+        continue;
+      }
+
+      waterMeter_State[channel] = WATER_STATE_CONFIRM;
+      waterMeter_CloseShift[channel] = 0;
+      waterMeter_ConfirmSamples[channel] = 0;
+      waterMeter_ConfirmStartMs[channel] = osal_GetSystemClock();
+    }
+
+    waterMeter_StartConfirmTimer();
 
     return ( events ^ WATER_EVT_PULSE_ISR );
   }
 
-  /* Debounce interval elapsed. */
+  /* 2 ms confirmation tick. */
   if ( events & WATER_EVT_PULSE_CHECK )
   {
-    waterMeter_ProcessDebounce();
+    waterMeter_ConfirmTimerActive = 0;
+    waterMeter_ProcessConfirm();
+    waterMeter_StartConfirmTimer();
+    waterMeter_ScheduleReleaseTimer();
+
     return ( events ^ WATER_EVT_PULSE_CHECK );
   }
 
-  /* Poll until the reed switch opens again. */
+  /* Release check: per-channel deadlines, shared timer. */
   if ( events & WATER_EVT_PULSE_RELEASE )
   {
     waterMeter_ProcessRelease();
+    waterMeter_StartConfirmTimer();
+    waterMeter_ScheduleReleaseTimer();
+
     return ( events ^ WATER_EVT_PULSE_RELEASE );
   }
 

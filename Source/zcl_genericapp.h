@@ -120,10 +120,34 @@ extern "C"
 #define WATER_HOT_IS_LOW()                  (((P1 & WATER_HOT_PIN_BV) == 0) ? TRUE : FALSE)
 #define WATER_PAIR_IS_LOW()                 (((P0 & WATER_PAIR_PIN_BV) == 0) ? TRUE : FALSE)
 
-/* Non-blocking debounce and release timing. */
-#define WATER_DEBOUNCE_MS                   20
+/* Non-blocking contact filtering. A pulse is a confirmed close-open
+ * cycle: the closing contact must stay low for 16 consecutive 2 ms
+ * samples (32 ms), the opening contact must stay high for 5 consecutive
+ * 10 ms samples (50 ms).
+ *
+ * The closure window is bounded, so early contact bounce restarts the
+ * 16-sample run instead of rejecting the pulse outright.
+ *
+ * Release polling backs off while the contact stays closed, but returns
+ * to 10 ms as soon as the first HIGH sample is seen, so a normal opening
+ * is confirmed in ~50 ms even after a long closure.
+ */
+#define WATER_CONFIRM_SAMPLE_MS             2
+#define WATER_CONFIRM_LOW_SAMPLES           16
+#define WATER_CONFIRM_MAX_MS                250
+#define WATER_CONFIRM_MAX_SAMPLES           (WATER_CONFIRM_MAX_MS / WATER_CONFIRM_SAMPLE_MS)
+
 #define WATER_RELEASE_POLL_MS               10
-#define WATER_RELEASE_TIMEOUT_TICKS         200   /* 2 seconds at 10 ms */
+#define WATER_RELEASE_HIGH_SAMPLES          5
+#define WATER_RELEASE_FAST_MS               WATER_RELEASE_POLL_MS
+#define WATER_RELEASE_SLOW_MS               100
+#define WATER_RELEASE_IDLE_MS               1000
+#define WATER_RELEASE_SLOW_AFTER_MS         2000UL
+#define WATER_RELEASE_IDLE_AFTER_MS         30000UL
+
+/* Pairing button only: 20 ms debounce and a 2 s stuck-button timeout. */
+#define WATER_DEBOUNCE_MS                   20
+#define WATER_RELEASE_TIMEOUT_TICKS         200
 
 /* Persistent pulse counters and volumes. */
 #define WATER_LITERS_PER_PULSE_DEFAULT      10.0f

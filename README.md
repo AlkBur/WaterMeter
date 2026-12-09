@@ -92,7 +92,7 @@ Both pulse inputs are configured as inputs with **internal pull-ups** and fallin
 
 - Reed contacts are dry contacts: connect the contact between the pin and **GND**. Polarity does not matter.
 - No external pull-up resistors are needed.
-- Input debounce is 20 ms. A pulse is counted if the pin is still low after debounce; the interrupt is re-armed when the contact opens (with a 2 s stuck-input timeout).
+- Pulse inputs are debounced in software: a closure must stay low for 16 consecutive 2 ms samples (≈32 ms), a release must stay high for 5 consecutive 10 ms samples (≈50 ms). See [Contact filtering](#contact-filtering).
 - For long cables, add a 1 kΩ series resistor at the pin and a 100 nF capacitor to GND.
 
 ### Battery and power
@@ -108,6 +108,8 @@ Both pulse inputs are configured as inputs with **internal pull-ups** and fallin
 ### Programmer connection
 
 `Connect.png` shows the CC Debugger / SmartRF04EB 10-pin header wiring:
+
+![CC Debugger / SmartRF04EB 10-pin header wiring](Connect.png)
 
 - 3.3 V, GND, RESETn, **DC** (debug clock), **DD** (debug data);
 - on CC2530, **DC = P2.2** and **DD = P2.1**.
@@ -319,6 +321,20 @@ NV layout used by Z-Stack on CC2530:
 - One confirmed pulse adds `Resolution` litres to the channel total and increments the pulse counter.
 - The Metering summation is recomputed as `litres × 1000` (rounded to the nearest millilitre).
 - When the total reaches `4 000 000 L`, the summation saturates at `0xFFFFFFFF` (`4 294 967 295` mL).
+
+### Contact filtering
+
+A pulse is a **confirmed close-open cycle**, not just an edge:
+
+1. A falling edge wakes the CPU; the pin interrupt is disabled for that channel.
+2. The contact level is sampled every **2 ms** for up to **250 ms**. A pulse is accepted after **16 consecutive LOW samples** (≈32 ms). A HIGH sample restarts the 16-sample run, so early contact bounce does not reject the pulse; a contact that never becomes stable is rejected.
+3. After a confirmed pulse the channel waits for the contact to open: **5 consecutive HIGH samples** at **10 ms** (≈50 ms).
+4. While the contact stays closed, the polling interval backs off to **100 ms** after 2 s and **1000 ms** after 30 s. The first HIGH sample immediately restores 10 ms polling, so a stuck contact does not drain the battery but a normal opening is still confirmed in ~50 ms.
+5. Re-arming the interrupt runs in a short critical section: clear the pin flag, verify HIGH, enable, re-check. If the contact has already closed again, the channel goes straight back to confirmation instead of losing the pulse.
+
+Each channel has its own state, shift register and next-check timestamp. The 2 ms and 10 ms timers are shared, but are started only when needed and never restart an already active channel.
+
+A contact that is **already closed at boot is not counted**. There was no observed falling edge and the same closure may already have been counted before a reset. The channel waits in the release state and is armed only after a confirmed opening. This trades at most one lost pulse per reset for the guarantee that reboots never increase the reading.
 
 ### NV persistence
 
