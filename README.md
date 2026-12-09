@@ -1,0 +1,387 @@
+# WaterMeter
+
+A battery-powered, two-channel pulse water meter for **Home Assistant / ZHA**, built on a **TI CC2530** with **Z-Stack 3.0.2**.
+
+The firmware exposes standard Zigbee **Simple Metering (`0x0702`)** on two endpoints, so ZHA creates native accumulating volume sensors — **no custom quirk is required**. The existing Analog Input (`0x000C`) interface is kept for the raw litre total and the pulse coefficient.
+
+---
+
+## Contents
+
+- [Overview](#overview)
+- [Repository layout](#repository-layout)
+- [Hardware](#hardware)
+- [Zigbee interface](#zigbee-interface)
+- [Home Assistant / ZHA](#home-assistant--zha)
+- [Initial meter readings](#initial-meter-readings)
+- [Building the firmware](#building-the-firmware)
+- [Flashing and preserving NV](#flashing-and-preserving-nv)
+- [Firmware behaviour](#firmware-behaviour)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+- [Russian documentation](#russian-documentation)
+
+---
+
+## Overview
+
+- Two independent pulse inputs:
+  - **Endpoint 8** — cold water;
+  - **Endpoint 9** — hot water.
+- Each endpoint provides:
+  - **Analog Input (`0x000C`)** — `PresentValue` in litres, `Resolution` in litres per pulse;
+  - **Simple Metering (`0x0702`)** — `CurrentSummationDelivered` in millilitres, unit “litres”, multiplier 1, divisor 1000.
+- ZHA shows each channel as a `Summation delivered` sensor:
+  - unit `L`, device class `volume`;
+  - state class `total_increasing`;
+  - three decimal places (`12.500 L`).
+- Totals and pulse coefficients are stored in NV with an A/B record and CRC16, so they survive power loss.
+- The device is a sleepy end device (`PM2`), polls its parent once per minute, and opens a fast-poll window for interviews.
+- Battery voltage and percentage are reported through the standard Power Configuration cluster.
+
+Design decisions:
+
+- Metering is used instead of only Analog Input because ZHA maps `CurrentSummationDelivered` to `TOTAL_INCREASING`, which is the correct semantic for a utility meter. Analog Input would be a plain `MEASUREMENT`.
+- `InstantaneousDemand` is intentionally **not implemented**: the meter only counts pulses and has no flow-rate information. ZHA correctly marks `0x0400` as unsupported after a successful read, so no extra entity is created.
+- No `zcl_se.c` is required; generic ZCL attribute handling covers the Metering cluster.
+
+---
+
+## Repository layout
+
+```
+Source/
+  zcl_genericapp.c          application logic, pulses, NV, reports, sleep
+  zcl_genericapp.h          endpoints, constants, event bits
+  zcl_genericapp_data.c     attribute tables, cluster lists, descriptors
+  OSAL_GenericApp.c         OSAL task registration
+CC2530DB/
+  Water.ewp                 IAR project
+  Water.eww                 IAR workspace
+  Water.ewd                 IAR debugger settings
+  f8wConfigWater.cfg        Z-Stack compile-time configuration
+firmware/
+  Water.hex                 prebuilt application image (no NV data)
+tools/
+  make_combined_hex.ps1     merges the application HEX with NV pages 121-126
+Connect.png                 CC Debugger / module wiring reference
+README.md                   this file
+README_RU.md                Russian documentation
+```
+
+Only the **CC2530 / EndDeviceEB** target is used. The `CC2531` and `CC2538` folders that come with the Z-Stack template are not part of this project and are ignored.
+
+---
+
+## Hardware
+
+### Pulse inputs
+
+| Channel | CC2530 pin | Active level |
+|---|---|---|
+| Cold water (EP8) | **P0.4** | low (contact to GND) |
+| Hot water (EP9) | **P1.4** | low (contact to GND) |
+| Pairing button | **P0.1** | low (button to GND) |
+
+Both pulse inputs are configured as inputs with **internal pull-ups** and falling-edge interrupts:
+
+```c
+#define WATER_COLD_PIN_BV  BV(4)   /* P0.4 */
+#define WATER_HOT_PIN_BV   BV(4)   /* P1.4 */
+```
+
+- Reed contacts are dry contacts: connect the contact between the pin and **GND**. Polarity does not matter.
+- No external pull-up resistors are needed.
+- Input debounce is 20 ms. A pulse is counted if the pin is still low after debounce; the interrupt is re-armed when the contact opens (with a 2 s stuck-input timeout).
+- For long cables, add a 1 kΩ series resistor at the pin and a 100 nF capacitor to GND.
+
+### Battery and power
+
+- Supply: **2×AA** in series (2.0–3.6 V; fresh alkaline ≈ 3.0–3.2 V).
+- Do **not** use 3×AA / 4×AA (4.5–6 V).
+- If a 3.7 V Li-ion cell is used, add a 3.0 V LDO.
+- Put 100 nF on each VDD pin and a 10–100 µF bulk capacitor near the module to absorb transmit current bursts.
+- Battery voltage is measured internally through the CC2530 **VDD/3** channel; no external divider is required.
+  - ≈ 2.0 V → 0 %
+  - ≈ 3.0 V → 100 % (ZCL value 200, i.e. 0.5 % units)
+
+### Programmer connection
+
+`Connect.png` shows the CC Debugger / SmartRF04EB 10-pin header wiring:
+
+- 3.3 V, GND, RESETn, **DC** (debug clock), **DD** (debug data);
+- on CC2530, **DC = P2.2** and **DD = P2.1**.
+
+Note: the debugger can power the target from its 3.3 V pin. When the board already has a battery, do not feed 3.3 V from both sources at the same time — either disconnect the battery while flashing, or leave the debugger’s 3.3 V pin unconnected.
+
+---
+
+## Zigbee interface
+
+Device type: `ZCL_HA_DEVICEID_SIMPLE_SENSOR` (`0x000C`).
+Profile: Home Automation (`0x0104`).
+
+### Endpoints and clusters
+
+| Endpoint | Purpose | Input clusters |
+|---|---|---|
+| 8 | Cold water | `0x0000` Basic, `0x0001` Power Configuration, `0x0003` Identify, `0x000C` Analog Input, `0x0702` Metering |
+| 9 | Hot water | `0x0000` Basic, `0x0003` Identify, `0x000C` Analog Input, `0x0702` Metering |
+
+Both endpoints have Basic (`0x0000`) in their output cluster list.
+
+### Metering attributes (`0x0702`)
+
+| Attribute | ID | Type | Value |
+|---|---|---|---|
+| `CurrentSummationDelivered` | `0x0000` | `uint48` | accumulated volume in **millilitres** (read/write) |
+| `Status` | `0x0200` | `bitmap8` | `0` (`NO_ALARMS`) |
+| `UnitOfMeasure` | `0x0300` | `enum8` | `0x07` (litres) |
+| `Multiplier` | `0x0301` | `uint24` | `1` |
+| `Divisor` | `0x0302` | `uint24` | `1000` |
+| `SummationFormatting` | `0x0303` | `bitmap8` | `0xFB` |
+| `MeteringDeviceType` | `0x0306` | `bitmap8` | `0x02` (water) |
+
+With multiplier 1 and divisor 1000, ZHA displays `12500` as `12.500 L`.
+
+### Analog Input attributes (`0x000C`)
+
+| Attribute | ID | Type | Value |
+|---|---|---|---|
+| `PresentValue` | `0x0055` | `single` | accumulated volume in **litres** (read/write) |
+| `Resolution` | `0x006A` | `single` | litres per pulse (read/write) |
+| `EngineeringUnits` | `0x0075` | `enum16` | `82` (litres) |
+| `ApplicationType` | `0x0100` | `uint32` | `12` |
+| `StatusFlags` | `0x006F` | `map8` | `0` |
+| `OutOfService` | `0x0051` | `bool` | `0` |
+
+`Resolution` is handled by a per-endpoint read/write callback because it is stored in a variable rather than at a fixed `dataPtr`.
+
+### Reporting
+
+- **Metering**: sent by the application with `zcl_SendReportCmd()`, because the 48-bit value exceeds the `bdb_Reporting` analog buffer. Minimum interval 10 s; a suppressed change is flushed by the 60 s tick; heartbeat every **5 minutes** so ZHA can recover totals after an HA restart.
+- **Analog Input `PresentValue`**: default reporting min 10 s, max 3600 s, change 0.5 L.
+- **Battery**: voltage/percentage every 6 hours; reporting min 1 h, max 12 h.
+
+---
+
+## Home Assistant / ZHA
+
+The device pairs as `TexasInstruments TI0001` with endpoints 8 and 9.
+
+### First interview / re-interview
+
+After a firmware update that changes descriptors, ZHA must read the simple descriptor again:
+
+1. Press **P0.1**, or power-cycle the device. Either action opens a **180-second fast-poll window** (one poll per second).
+2. Within three minutes open the device in ZHA → ⋮ → **Reconfigure device**.
+3. If the new cluster still does not appear, repeat the reset and reconfigure. There is no need to remove the device from ZHA: the network and counters are kept in NV.
+
+Outside this window the device polls once per 60 s, which is normal for a battery end device. A first read to a sleeping device can time out; that is why the fast-poll window exists.
+
+### Expected entities
+
+- **`Summation delivered`** — one per endpoint (8 cold, 9 hot):
+  - unit `L`, device class `volume`, state class `total_increasing`;
+  - suggested display precision 3;
+  - attributes include `device_type: Water Metering`, `status: NO_ALARMS`, `zcl_unit_of_measurement: 7`.
+- **Battery** — percentage and voltage (EP8).
+- No `Instantaneous Demand` entity.
+
+The old Analog Input `PresentValue` sensors may still exist; they can be disabled in HA if they duplicate the volume reading.
+
+### Unit display
+
+The summation entity reports litres. HA can display it in cubic metres: open the entity settings and change the unit to `m³`; HA performs the conversion.
+
+---
+
+## Initial meter readings
+
+Both totals can be set once from ZHA so HA matches the mechanical meter. Open the fast-poll window first (press **P0.1** or power-cycle), otherwise the sleepy device may not answer the write before the coordinator times out.
+
+### Option A — Analog Input `PresentValue` (litres)
+
+1. **Manage Zigbee device** → endpoint **8** (cold) or **9** (hot).
+2. Cluster **AnalogInput (`0x000C`)**.
+3. Attribute **`present_value` (`0x0055`)**.
+4. Enter the value in **litres**: `m³ × 1000`.
+5. **Write attribute**, then **Get value** to verify.
+
+| Meter shows | Enter |
+|---|---|
+| `0.030 m³` | `30` |
+| `12.345 m³` | `12345` |
+| `123.456 m³` | `123456` |
+
+### Option B — Metering `CurrentSummationDelivered` (millilitres)
+
+1. **Manage Zigbee device** → endpoint **8** or **9**.
+2. Cluster **SmartEnergyMetering (`0x0702`)**.
+3. Attribute **`current_summ_delivered` (`0x0000`)**.
+4. Enter the value in **millilitres**: `m³ × 1 000 000`.
+5. Write and read back.
+
+| Meter shows | Enter |
+|---|---|
+| `0.030 m³` | `30000` |
+| `12.345 m³` | `12345000` |
+| `123.456 m³` | `123456000` |
+
+Both paths set the accumulated volume, recompute the other representation, persist to NV immediately and queue a Metering report. The pulse counter is not reset.
+
+Limits: the maximum is `4 000 000 000` mL (`4 000 000 L` = `4000 m³`); larger values are rejected. Values below zero, NaN and infinity are rejected.
+
+> **Statistics note:** `total_increasing` interprets a large upward change as consumption. If long-term statistics matter, set the reading before statistics accumulate, or adjust/clear the entity statistics afterwards in **Developer tools → Statistics**.
+
+---
+
+## Building the firmware
+
+Requirements:
+
+- **IAR Embedded Workbench for 8051 8.3**;
+- **Z-Stack 3.0.2** installed at `C:\Texas Instruments\Z-Stack 3.0.2`.
+
+Command line:
+
+```powershell
+& "C:\Program Files (x86)\IAR Systems\Embedded Workbench 8.3\common\bin\IarBuild.exe" `
+  "C:\Texas Instruments\Z-Stack 3.0.2\Projects\zstack\HomeAutomation\Water\CC2530DB\Water.ewp" `
+  -build EndDeviceEB
+```
+
+Output:
+
+```
+CC2530DB\EndDeviceEB\Exe\Water.hex
+```
+
+The build should report `0 errors`. Two `Warning[410]` messages from `OSAL_Math.s51` are expected and harmless.
+
+The prebuilt image in `firmware/Water.hex` is the application only. It ends well below `0x3C800`, the start of the NV area, and contains no network keys or per-device data.
+
+---
+
+## Flashing and preserving NV
+
+`SmartRF Flash Programmer` (CLI: `SmartRFProgConsole.exe`) behaviour:
+
+- `PV` — **Program (append) and verify**: writes only into erased (`0xFF`) areas, so it cannot update an existing image;
+- `EPV` — **Erase, program and verify**: performs a mass erase, including NV pages 121–126 (network, keys, counters).
+
+To update the firmware and keep the Zigbee network and meter totals:
+
+1. **Back up NV.** Read pages 121–126 (application NV) and page 127 (secondary IEEE):
+
+   ```powershell
+   & $exe S "RP=121" "F=nv121.bin"
+   # ... up to RP=127
+   ```
+
+2. **Build a combined HEX** from the application image and NV pages 121–126, placed at `0x3C800–0x3F7FF`. Page 127 is deliberately not included:
+
+   ```powershell
+   .\tools\make_combined_hex.ps1 `
+     -AppHex  .\firmware\Water.hex `
+     -NvDir   .\nv_backup `
+     -OutHex  .\Water_with_nv.hex
+   ```
+
+3. **Flash the combined image in one command**, so the CPU is halted for the whole erase/program cycle and the running firmware cannot rewrite NV:
+
+   ```powershell
+   & $exe S "EPV" "F=Water_with_nv.hex"
+   ```
+
+4. Read pages 121–127 back and verify the PAN ID, channel, short address, bindings, IEEE address and water totals.
+
+Do **not** restore NV with separate `EWP=121…` commands after flashing: the application is already running and may compact/rewrite the pages while the commands are being sent.
+
+> **Never publish NV dumps or combined images.** They contain network keys, PAN ID, addresses and counters. Only `firmware/Water.hex` (application only) belongs in the repository.
+
+NV layout used by Z-Stack on CC2530:
+
+| Item | Value |
+|---|---|
+| NV pages | 121–126 (`0x3C800–0x3F7FF`) |
+| Page 127 | secondary IEEE address |
+| Water record A | `0x0410` |
+| Water record B | `0x0411` |
+| Report configuration version | `0x0412` |
+
+---
+
+## Firmware behaviour
+
+### Pulse accounting
+
+- One confirmed pulse adds `Resolution` litres to the channel total and increments the pulse counter.
+- The Metering summation is recomputed as `litres × 1000` (rounded to the nearest millilitre).
+- When the total reaches `4 000 000 L`, the summation saturates at `0xFFFFFFFF` (`4 294 967 295` mL).
+
+### NV persistence
+
+- Record IDs `0x0410` (A) and `0x0411` (B), magic `WATR`, version 1, record size 34 bytes, CRC16.
+- The newest valid sequence number wins; invalid CRC records are ignored.
+- Save at most every 15 minutes, or after 30 pulses. Writes triggered by configuration or initial-reading changes are saved immediately.
+
+### Sleep and polling
+
+- `POWER_SAVING` is enabled; the CC2530 enters `PM2` between polls.
+- Normal poll rate: 60 s.
+- Fast poll rate: 1 s for 180 s after reset, during commissioning, or after pressing **P0.1** while already joined.
+- Pressing **P0.1** when the device is already on a network does not start steering; it only opens the fast-poll window for a re-interview.
+
+### Metering reports
+
+- Sent to the Zigbee coordinator (`0x0000`, endpoint 1) as unsolicited reports.
+- Minimum interval 10 s; pending changes are flushed by the 60 s tick.
+- Heartbeat every 5 minutes even without consumption.
+
+---
+
+## Troubleshooting
+
+**A read returns `null` / times out during interview**
+The device is sleepy. Press **P0.1** or power-cycle, then run **Reconfigure device** within the 180 s window.
+
+**An extra `Instantaneous Demand` entity appears**
+`0x0400` was not read successfully during the interview. Re-interview in the fast-poll window; a successful read marks the attribute unsupported. An already-created entity can be deleted in HA.
+
+**Write shows a green check but the value does not change**
+ZHA’s check mark only means the request was sent. Make sure you are writing the correct attribute:
+- `present_value` — litres;
+- `current_summ_delivered` — millilitres.
+Open the P0.1 window first. Read the attribute back to confirm.
+
+**`Error code 0xE0000004: HC Error: stall PID` / “Not able to reset SmartRF04EB”**
+The debugger’s USB channel is stuck. Unplug/replug the debugger, press RESET on the board, or power-cycle the whole setup. Software disable/enable of the device may not be enough.
+
+**The device is not reachable after flashing**
+Check that the combined image included pages 121–126 and that page 127 was not overwritten. Verify the short address, PAN ID and channel from the NV dump.
+
+**Firmware update erased the network**
+`EPV` always performs a mass erase. Use the combined-HEX procedure above to restore the network in the same operation.
+
+---
+
+## Limitations
+
+- Summation is stored as `uint32` millilitres internally, so it saturates at ≈ `4 294 967 L`; a configured total of `4 000 000 L` or more is clamped. This limit is intentional.
+- Totals are kept as 32-bit floats in litres: resolution is about 0.01 L at typical domestic values, coarser near the saturation limit.
+- No `InstantaneousDemand`, tiers, or flow rate: the hardware only provides pulses.
+- No OTA firmware update; flashing is done over the debug interface.
+- The device is a Zigbee end device and requires a parent router/coordinator; it does not form a network.
+
+---
+
+## Russian documentation
+
+A detailed Russian guide is available in [`README_RU.md`](README_RU.md). It covers the same firmware but includes more narrative about the ZHA behaviour and the NV flashing workflow.
+
+---
+
+## Disclaimer
+
+This project is provided as-is, without warranty. Flashing erases the CC2530 flash; always back up NV before updating a device that is already commissioned.

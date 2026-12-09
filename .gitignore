@@ -1,0 +1,25 @@
+# IAR Embedded Workbench build artifacts
+CC2530DB/**/Obj/
+CC2530DB/**/List/
+CC2530DB/**/Exe/
+CC2530DB/settings/
+CC2530DB/*.dep
+CC2530DB/*.ewt
+CC2530DB/Backup of *.ewp
+
+# Unused Z-Stack template targets (not part of this project)
+CC2531/
+CC2538/
+
+# Per-device data: never commit NV dumps, network keys or combined images
+*.bin
+*_with_nv*.hex
+water_nv_*/
+nv_backup/
+
+# OS / editor files
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
