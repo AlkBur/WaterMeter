@@ -105,6 +105,72 @@ Both pulse inputs are configured as inputs with **internal pull-ups** and fallin
   - ≈ 2.0 V → 0 %
   - ≈ 3.0 V → 100 % (ZCL value 200, i.e. 0.5 % units)
 
+### Power consumption and battery life
+
+Measured on the CC2530 module used by this project:
+
+| State | Current |
+|---|---|
+| PM2 sleep (CPU and radio off) | ≈ 1.1 µA |
+| Active, radio off | ≈ 8 mA |
+| Transmit burst (a few ms) | ≈ 25–30 mA |
+
+Average current depends on the wake schedule:
+
+- MAC poll every 60 s, ~5–10 ms per wake;
+- Metering heartbeat: two reports every 5 minutes;
+- Battery measurement every 6 h: 200 ms settle + 4 × 4 ADC samples,
+  ~0.35 s typical (2.4 s worst case);
+- 180 s awake after reset or during commissioning.
+
+That gives **≈ 5–10 µA average**.
+
+With 2×AA alkaline (2000–2500 mAh usable down to 2.0 V):
+
+```text
+2000–2500 mAh / 5–10 µA ≈ 200 000–500 000 h ≈ 25–55 years
+```
+
+This is only the load budget. In practice the shelf life of the cells
+dominates: alkaline self-discharge is 2–3 %/year (≈ 5–7 µA equivalent),
+so expect **5–10 years at room temperature** and **3–6 years at
++35…+40 °C**. Cheap cells can leak after 2–4 years; replace them every
+3–5 years or use branded leak-resistant AA cells.
+
+Because the percentage is linear from 2.0 V (0 %) to 3.0 V (100 %), the
+reported value stays around 50–60 % for most of an alkaline cell's life
+and falls quickly near the end. This is expected, not a measurement fault.
+
+### Battery measurement check
+
+Battery attributes are exposed on **endpoint 8**, cluster **Power
+Configuration (`0x0001`)**. Read `BatteryVoltage (0x0020)` and
+`BatteryPercentageRemaining (0x0021)` there; the other endpoint carries no
+battery data.
+
+The measurement runs only after a **200 ms** settle following wake-up.
+Four series of four ADC samples are taken, with 50 ms between series, and
+the median of the four series averages is used. The measurement is
+rejected when the median is 0 or ≥ 2047, when the result is outside
+1500–3600 mV, or when the two middle series differ by more than **15 %**
+(an application sanity rule, not a CC2530 datasheet limit). In that case
+the previous trustworthy value is kept and no report is sent. A stable low
+voltage is written as-is: the percentage is never clamped or rate-limited
+to hide a supply problem.
+
+After flashing the current build, a manual ZHA read returned:
+
+| Attribute | Value | Meaning |
+|---|---|---|
+| `0x0020` | 31 | 3.1 V |
+| `0x0021` | 200 | 100 % |
+
+The old firmware could report `0x0021 = 32` (16 %, ≈2.16 V) immediately
+after wake. The current settle-and-median path should not let such a
+transient reach the attributes. If Home Assistant still shows 16 %, that
+is cached history: re-read the attributes (P0.1 opens the 180 s fast-poll
+window).
+
 ### Programmer connection
 
 `Connect.png` shows the CC Debugger / SmartRF04EB 10-pin header wiring:
