@@ -208,6 +208,27 @@ static uint32 waterMeter_DiagUntil;
 static uint32 waterMeter_PairUntil;
 static uint8  waterMeter_SleepHeld;
 
+/* Battery measurement session. The measurement is split into OSAL steps
+ * so that no blocking delay is used between the settle time and the four
+ * conversion series.
+ */
+#define WATER_BATT_IDLE                     0
+#define WATER_BATT_SETTLE                   1
+#define WATER_BATT_SAMPLE                   2
+
+static uint8  waterMeter_BattState = WATER_BATT_IDLE;
+static uint8  waterMeter_BattSeries;
+static uint16 waterMeter_BattAvg[WATER_BATTERY_SERIES];
+static uint32 waterMeter_BattStartMs;
+
+/* Activity markers used to keep the ADC away from a busy radio or from
+ * a flash write. AF_DATA_CONFIRM_CMD and ZCL_INCOMING_MSG are only
+ * application-level hints: they are additional protection, not a
+ * guarantee that the MAC is idle. The NV exclusion is mandatory.
+ */
+static uint32 waterMeter_LastNvMs;
+static uint32 waterMeter_LastRadioMs;
+
 /*********************************************************************
  * LOCAL FUNCTIONS
  */
@@ -249,7 +270,10 @@ static void zclSampleApp_BatteryWarningCB( uint8 voltLevel);
 static void waterMeter_GpioInit( void );
 static void waterMeter_SleepHoldInit( void );
 static void waterMeter_SleepHoldUpdate( void );
-static void waterMeter_MeasureBattery( void );
+static uint8 waterMeter_BatteryGate( uint32 now, uint8 ignoreTemporary );
+static void waterMeter_BatteryRequest( void );
+static void waterMeter_BatteryStep( void );
+static void waterMeter_BatteryFinish( void );
 static void waterMeter_CountPulse( uint8 channel );
 static uint8 waterMeter_PinIsLow( uint8 channel );
 static void waterMeter_EnablePinIrq( uint8 channel );
@@ -578,6 +602,11 @@ static void waterMeter_NvSave( uint8 force )
     waterMeter_NvSeq--;
   }
 
+  /* Keep the ADC away from the flash write and from the short period
+   * right after it. OnBoard_CheckVoltage() inside osal_nv_write() also
+   * performs an 8-bit conversion, so the settle time matters.
+   */
+  waterMeter_LastNvMs      = osal_GetSystemClock();
   waterMeter_NvWriteActive = FALSE;
 }
 
@@ -684,6 +713,11 @@ static uint8 waterMeter_SendMeteringReport( uint8 channel )
                            &dstAddr, ZCL_CLUSTER_ID_SE_METERING, report,
                            ZCL_FRAME_SERVER_CLIENT_DIR, TRUE,
                            waterMeter_MeterTransSeq++ );
+
+  /* The AF frame is queued now. Keep the battery ADC away from the
+   * upcoming CSMA/transmission window.
+   */
+  waterMeter_LastRadioMs = osal_GetSystemClock();
 
   osal_mem_free( report );
   return TRUE;
@@ -1340,7 +1374,11 @@ static void waterMeter_SleepHoldUpdate( void )
     }
   }
 
-  if ( remaining > 0 )
+  /* A battery session also keeps the device awake: the settle time and
+   * the four series must run at full clock, not inside another PM2 nap.
+   * waterMeter_BatteryFinish() calls this function to release the hold.
+   */
+  if ( (remaining > 0) || (waterMeter_BattState != WATER_BATT_IDLE) )
   {
     if ( !waterMeter_SleepHeld )
     {
@@ -1348,8 +1386,11 @@ static void waterMeter_SleepHoldUpdate( void )
       waterMeter_SleepHeld = TRUE;
     }
 
-    /* Re-arm for the longer of the two deadlines. */
-    osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_ALLOW_SLEEP, remaining );
+    /* Re-arm for the longer of the two diagnostic/pairing deadlines. */
+    if ( remaining > 0 )
+    {
+      osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_ALLOW_SLEEP, remaining );
+    }
   }
   else if ( waterMeter_SleepHeld )
   {
@@ -1369,29 +1410,109 @@ static void waterMeter_SleepHoldUpdate( void )
 }
 
 /*********************************************************************
- * @fn      waterMeter_MeasureBattery
+ * @fn      waterMeter_BatteryGate
  *
- * @brief   Measure VDD through the CC2530 internal VDD/3 channel and
- *          update the Power Configuration attributes. HalAdcRead()
- *          returns an offset-binary 16-bit value shifted right by four
- *          bits for 12-bit resolution; for the positive VDD/3 input the
- *          usable full scale is 2047. With the internal 1.15 V
- *          reference: VDD(mV) = raw * 3 * 1150 / 2047.
+ * @brief   Tells whether it is safe to start the next conversion series.
  *
- *          This is a rough battery indicator, not a fuel gauge.
+ *          The NV exclusion is mandatory: while an application NV write
+ *          is in progress, or within WATER_BATTERY_NV_GUARD_MS after one,
+ *          no measurement is taken, even after the deferral deadline.
+ *          Both conditions are bounded in time (a write is synchronous
+ *          and the guard is 500 ms), so they cannot postpone forever.
+ *
+ *          Recent radio activity and a pending metering report are only
+ *          temporary hints. AF_DATA_CONFIRM_CMD and ZCL_INCOMING_MSG do
+ *          not prove that the MAC is idle, so the caller may ignore them
+ *          once WATER_BATTERY_DEFER_MAX_MS has expired.
+ *
+ * @param   now             - current OSAL clock
+ * @param   ignoreTemporary - TRUE after the deferral deadline
+ *
+ * @return  TRUE if a conversion series may be taken.
  */
-static void waterMeter_MeasureBattery( void )
+static uint8 waterMeter_BatteryGate( uint32 now, uint8 ignoreTemporary )
 {
-#if ( HAL_ADC == TRUE )
+  if ( waterMeter_NvWriteActive )
+  {
+    return FALSE;
+  }
+
+  if ( (uint32)(now - waterMeter_LastNvMs) < WATER_BATTERY_NV_GUARD_MS )
+  {
+    return FALSE;
+  }
+
+  if ( !ignoreTemporary )
+  {
+    if ( (uint32)(now - waterMeter_LastRadioMs) < WATER_BATTERY_RADIO_GUARD_MS )
+    {
+      return FALSE;
+    }
+
+    if ( waterMeter_MeterReportPending )
+    {
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+/*********************************************************************
+ * @fn      waterMeter_BatteryRequest
+ *
+ * @brief   Starts a battery measurement session. The device is kept
+ *          awake for the settle time and for the four series; it returns
+ *          to PM2 in waterMeter_BatteryFinish().
+ */
+static void waterMeter_BatteryRequest( void )
+{
+  if ( waterMeter_BattState != WATER_BATT_IDLE )
+  {
+    return;
+  }
+
+  waterMeter_BattState   = WATER_BATT_SETTLE;
+  waterMeter_BattStartMs = osal_GetSystemClock();
+
+  waterMeter_SleepHoldUpdate();
+  osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_BATTERY_STEP,
+                      WATER_BATTERY_SETTLE_MS );
+}
+
+/*********************************************************************
+ * @fn      waterMeter_BatteryStep
+ *
+ * @brief   OSAL step of the battery session: gate the activity, then
+ *          take one series of WATER_BATTERY_ADC_SAMPLES conversions and
+ *          store its average. After four series the result is finalised.
+ */
+static void waterMeter_BatteryStep( void )
+{
+  uint32 now = osal_GetSystemClock();
+  uint32 sum;
   uint8  i;
-  uint32 sum = 0;
-  uint32 raw;
-  uint32 mv;
-  uint8  voltage;
-  uint8  percentage;
+  uint8  deferTimedOut;
+
+  deferTimedOut = ((uint32)(now - waterMeter_BattStartMs) >=
+                   WATER_BATTERY_DEFER_MAX_MS) ? TRUE : FALSE;
+
+  if ( !waterMeter_BatteryGate( now, deferTimedOut ) )
+  {
+    osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_BATTERY_STEP,
+                        WATER_BATTERY_SERIES_GAP_MS );
+    return;
+  }
+
+  if ( waterMeter_BattState == WATER_BATT_SETTLE )
+  {
+    waterMeter_BattState  = WATER_BATT_SAMPLE;
+    waterMeter_BattSeries = 0;
+  }
 
   HalAdcSetReference( HAL_ADC_REF_125V );
 
+  sum = 0;
   for ( i = 0; i < WATER_BATTERY_ADC_SAMPLES; i++ )
   {
     sum += HalAdcRead( HAL_ADC_CHANNEL_VDD, HAL_ADC_RESOLUTION_12 );
@@ -1399,7 +1520,82 @@ static void waterMeter_MeasureBattery( void )
 
   HalAdcSetReference( HAL_ADC_REF_AVDD );
 
-  raw = sum / WATER_BATTERY_ADC_SAMPLES;
+  waterMeter_BattAvg[waterMeter_BattSeries] =
+      (uint16)(sum / WATER_BATTERY_ADC_SAMPLES);
+
+  waterMeter_BattSeries++;
+
+  if ( waterMeter_BattSeries < WATER_BATTERY_SERIES )
+  {
+    osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_BATTERY_STEP,
+                        WATER_BATTERY_SERIES_GAP_MS );
+  }
+  else
+  {
+    waterMeter_BatteryFinish();
+  }
+}
+
+/*********************************************************************
+ * @fn      waterMeter_BatteryFinish
+ *
+ * @brief   Converts the median of the four series averages into the
+ *          Power Configuration attributes. The ADC formula, the ZCL
+ *          units and the attribute types are unchanged; only the raw
+ *          value feeding the formula is the median instead of a single
+ *          four-sample average.
+ *
+ *          HalAdcRead() returns an offset-binary 16-bit value shifted
+ *          right by four bits for 12-bit resolution; for the positive
+ *          VDD/3 input the usable full scale is 2047. With the internal
+ *          1.15 V reference: VDD(mV) = raw * 3 * 1150 / 2047.
+ *
+ *          A measurement is rejected when it is clearly invalid:
+ *          saturated, physically impossible for a running CC2530, or
+ *          when the two middle series disagree by more than
+ *          WATER_BATTERY_SPREAD_MAX_PCT (an additional sanity threshold,
+ *          not a CC2530 datasheet limit). A single outlier does not
+ *          affect the median and is not rejected. A stable low voltage
+ *          is always written as-is: the percentage is never clamped or
+ *          rate-limited to hide a supply problem.
+ */
+static void waterMeter_BatteryFinish( void )
+{
+  uint16 v[WATER_BATTERY_SERIES];
+  uint16 median;
+  uint16 t;
+  uint32 raw;
+  uint32 mv;
+  uint8  voltage;
+  uint8  percentage;
+  uint8  i;
+  uint8  j;
+  uint8  valid = TRUE;
+
+  for ( i = 0; i < WATER_BATTERY_SERIES; i++ )
+  {
+    v[i] = waterMeter_BattAvg[i];
+  }
+
+  /* Insertion sort of the four series averages. */
+  for ( i = 1; i < WATER_BATTERY_SERIES; i++ )
+  {
+    t = v[i];
+    j = i;
+
+    while ( (j > 0) && (v[j - 1] > t) )
+    {
+      v[j] = v[j - 1];
+      j--;
+    }
+
+    v[j] = t;
+  }
+
+  /* Median of an even count: mean of the two central values. */
+  median = (uint16)(((uint32)v[1] + (uint32)v[2] + 1UL) / 2UL);
+
+  raw = median;
   if ( raw > WATER_ADC_FULL_SCALE )
   {
     raw = WATER_ADC_FULL_SCALE;
@@ -1412,34 +1608,56 @@ static void waterMeter_MeasureBattery( void )
   mv = ( raw * (3UL * WATER_ADC_VREF_MV) + (WATER_ADC_FULL_SCALE / 2UL) ) /
        WATER_ADC_FULL_SCALE;
 
-  voltage = (uint8)((mv + 50UL) / 100UL);
-
-  if ( mv <= WATER_BATTERY_MIN_MV )
+  if ( (median == 0) ||
+       (median >= WATER_ADC_FULL_SCALE) ||
+       (mv < WATER_BATTERY_VALID_MIN_MV) ||
+       (mv > WATER_BATTERY_VALID_MAX_MV) ||
+       (((uint32)(v[2] - v[1]) * 100UL) >
+        ((uint32)median * WATER_BATTERY_SPREAD_MAX_PCT)) )
   {
-    percentage = 0;
-  }
-  else if ( mv >= WATER_BATTERY_MAX_MV )
-  {
-    percentage = 200;
-  }
-  else
-  {
-    percentage = (uint8)(((mv - WATER_BATTERY_MIN_MV) * 200UL) /
-                         (WATER_BATTERY_MAX_MV - WATER_BATTERY_MIN_MV));
+    valid = FALSE;
   }
 
-  zclGenericApp_BatteryVoltage = voltage;
-  zclGenericApp_BatteryPercentage = percentage;
+  if ( valid )
+  {
+    voltage = (uint8)((mv + 50UL) / 100UL);
+
+    if ( mv <= WATER_BATTERY_MIN_MV )
+    {
+      percentage = 0;
+    }
+    else if ( mv >= WATER_BATTERY_MAX_MV )
+    {
+      percentage = 200;
+    }
+    else
+    {
+      percentage = (uint8)(((mv - WATER_BATTERY_MIN_MV) * 200UL) /
+                           (WATER_BATTERY_MAX_MV - WATER_BATTERY_MIN_MV));
+    }
+
+    /* Update both attributes from the same final measurement, and ask
+     * for a report only when the trustworthy value really changed.
+     */
+    if ( (voltage != zclGenericApp_BatteryVoltage) ||
+         (percentage != zclGenericApp_BatteryPercentage) )
+    {
+      zclGenericApp_BatteryVoltage    = voltage;
+      zclGenericApp_BatteryPercentage = percentage;
 
 #ifdef BDB_REPORTING
-  (void)bdb_RepChangedAttrValue( GENERICAPP_ENDPOINT_COLD,
-                                 ZCL_CLUSTER_ID_GEN_POWER_CFG,
-                                 ATTRID_POWER_CFG_BATTERY_VOLTAGE );
-  (void)bdb_RepChangedAttrValue( GENERICAPP_ENDPOINT_COLD,
-                                 ZCL_CLUSTER_ID_GEN_POWER_CFG,
-                                 ATTRID_POWER_CFG_BATTERY_PERCENTAGE_REMAINING );
+      (void)bdb_RepChangedAttrValue( GENERICAPP_ENDPOINT_COLD,
+                                     ZCL_CLUSTER_ID_GEN_POWER_CFG,
+                                     ATTRID_POWER_CFG_BATTERY_VOLTAGE );
+      (void)bdb_RepChangedAttrValue( GENERICAPP_ENDPOINT_COLD,
+                                     ZCL_CLUSTER_ID_GEN_POWER_CFG,
+                                     ATTRID_POWER_CFG_BATTERY_PERCENTAGE_REMAINING );
 #endif
-#endif
+    }
+  }
+
+  waterMeter_BattState = WATER_BATT_IDLE;
+  waterMeter_SleepHoldUpdate();
 }
 
 /*********************************************************************
@@ -1964,8 +2182,20 @@ uint16 zclGenericApp_event_loop( uint8 task_id, uint16 events )
       switch ( MSGpkt->hdr.event )
       {
         case ZCL_INCOMING_MSG:
+          /* Application-level hint only: a received frame keeps the
+           * battery ADC away from the following milliseconds.
+           */
+          waterMeter_LastRadioMs = osal_GetSystemClock();
           // Incoming ZCL Foundation command/response messages
           zclGenericApp_ProcessIncomingMsg( (zclIncomingMsg_t *)MSGpkt );
+          break;
+
+        case AF_DATA_CONFIRM_CMD:
+          /* Transmission finished. This is a hint, not a proof that the
+           * MAC is idle; it is still useful to avoid the ADC right after
+           * a report.
+           */
+          waterMeter_LastRadioMs = osal_GetSystemClock();
           break;
 
         case KEY_CHANGE:
@@ -2195,12 +2425,21 @@ uint16 zclGenericApp_event_loop( uint8 task_id, uint16 events )
   }
 #endif
 
-  /* Periodic battery measurement. */
+  /* Battery measurement request: periodic (6 h), network events or the
+   * low-voltage callback. Start a non-blocking session.
+   */
   if ( events & WATER_EVT_BATTERY )
   {
-    waterMeter_MeasureBattery();
     osal_start_timerEx( zclGenericApp_TaskID, WATER_EVT_BATTERY, WATER_BATTERY_PERIOD_MS );
+    waterMeter_BatteryRequest();
     return ( events ^ WATER_EVT_BATTERY );
+  }
+
+  /* One conversion series of the battery session. */
+  if ( events & WATER_EVT_BATTERY_STEP )
+  {
+    waterMeter_BatteryStep();
+    return ( events ^ WATER_EVT_BATTERY_STEP );
   }
 
   /* Diagnostic or pairing sleep hold expired. Re-evaluate both windows. */

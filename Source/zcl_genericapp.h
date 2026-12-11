@@ -219,6 +219,36 @@ extern "C"
 #define WATER_BATTERY_FIRST_MS              5000UL
 #define WATER_BATTERY_PERIOD_MS             (6UL * 60UL * 60UL * 1000UL)
 
+/* Measurement scheduling.
+ *
+ * A measurement is a short OSAL-timer session, never a blocking delay.
+ * The device is held awake for the 200 ms settle time so that the ADC
+ * really runs 200 ms after the PM2 wake-up instead of being taken right
+ * after the wake. Four series of four conversions are averaged one by
+ * one, spaced by 50 ms, and the final value is the median of the four
+ * series averages: a single disturbed series does not move the result.
+ *
+ * WATER_BATTERY_DEFER_MAX_MS bounds the postponement caused by recent
+ * radio activity or a pending report. It never overrides the mandatory
+ * "no measurement during or right after an NV write" rule.
+ *
+ * WATER_BATTERY_SPREAD_MAX_PCT is an additional sanity threshold, not a
+ * CC2530 datasheet limit: if the two middle series differ by more than
+ * this percentage, the whole measurement is considered unstable and the
+ * attributes keep their previous value.
+ */
+#define WATER_EVT_BATTERY_STEP              0x0008
+
+#define WATER_BATTERY_SETTLE_MS             200UL
+#define WATER_BATTERY_SERIES                4
+#define WATER_BATTERY_SERIES_GAP_MS         50UL
+#define WATER_BATTERY_DEFER_MAX_MS          2000UL
+#define WATER_BATTERY_NV_GUARD_MS           500UL
+#define WATER_BATTERY_RADIO_GUARD_MS        300UL
+#define WATER_BATTERY_SPREAD_MAX_PCT        15UL
+#define WATER_BATTERY_VALID_MIN_MV          1500UL
+#define WATER_BATTERY_VALID_MAX_MV          3600UL
+
 #define WATER_BATTERY_REPORT_MIN_S          3600
 #define WATER_BATTERY_REPORT_MAX_S          43200
 
