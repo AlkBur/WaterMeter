@@ -64,6 +64,8 @@ firmware/
   Water.hex                 prebuilt application image (no NV data)
 tools/
   make_combined_hex.ps1     merges the application HEX with NV pages 121-126
+patches/
+  bdb_Reporting.c.patch     SDK fix for bdb_RepReport() (shared value buffer)
 Connect.png                 CC Debugger / module wiring reference
 README.md                   this file
 README_RU.md                Russian documentation
@@ -158,18 +160,12 @@ the previous trustworthy value is kept and no report is sent. A stable low
 voltage is written as-is: the percentage is never clamped or rate-limited
 to hide a supply problem.
 
-After flashing the current build, a manual ZHA read returned:
-
-| Attribute | Value | Meaning |
-|---|---|---|
-| `0x0020` | 31 | 3.1 V |
-| `0x0021` | 200 | 100 % |
-
-The old firmware could report `0x0021 = 32` (16 %, ≈2.16 V) immediately
-after wake. The current settle-and-median path should not let such a
-transient reach the attributes. If Home Assistant still shows 16 %, that
-is cached history: re-read the attributes (P0.1 opens the 180 s fast-poll
-window).
+A direct read returns the current device values (for example `0x0020 = 30`
+(3.0 V) and `0x0021 = 199` (99.5 %)). Home Assistant updates after a report or
+a ZHA read; `zha_toolkit` raw reads do not update the Zigpy cache. The old
+firmware could report `0x0021 = 32` (16 %, ≈2.16 V) immediately after wake;
+the settle-and-median path prevents such a transient from reaching the
+attributes.
 
 ### Programmer connection
 
@@ -229,7 +225,40 @@ With multiplier 1 and divisor 1000, ZHA displays `12500` as `12.500 L`.
 
 - **Metering**: sent by the application with `zcl_SendReportCmd()`, because the 48-bit value exceeds the `bdb_Reporting` analog buffer. Minimum interval 10 s; a suppressed change is flushed by the 60 s tick; heartbeat every **5 minutes** so ZHA can recover totals after an HA restart.
 - **Analog Input `PresentValue`**: default reporting min 10 s, max 3600 s, change 0.5 L.
-- **Battery**: voltage/percentage every 6 hours; reporting min 1 h, max 12 h.
+- **Battery**: voltage/percentage every 6 hours; firmware default reporting min 1 h, max 12 h (ZHA may configure 1 h / 3 h).
+
+### Battery report value fix
+
+The current firmware fixes a multi-attribute reporting bug in the Z-Stack BDB
+reporting code (`Components/stack/bdb/bdb_Reporting.c`, `bdb_RepReport()`).
+Previously `bdb_RepFindAttrEntry()` returned a pointer to the single shared
+4-byte buffer `gAttrDataValue`; `bdb_RepReport()` stored that pointer for every
+attribute and serialized the report after the loop, so the last processed
+attribute overwrote all earlier values. The battery report therefore carried
+the voltage value (30) for both `0x0020` and `0x0021`; a direct read still
+returned the correct 199, while Home Assistant stayed at 15.0 % from the cached
+value.
+
+The fix gives every attribute its own value buffer in `bdb_RepReport()`, fills
+`attrList` compactly with a separate `reportCount` index, sets
+`numAttr = reportCount`, checks both allocations and frees both buffers on all
+paths. The `lastValueReported` delta logic is unchanged. After the fix the
+Battery entity follows the real percentage (for example 98 % at about 2.98 V
+instead of 15 %); the periodic report carries independent values, for example
+`21 00 20 C4` (0x0021 = 196) and `20 00 20 1E` (0x0020 = 30).
+
+The same build removes the temporary diagnostic journal: cluster `0x0FF0`
+(65 attributes: 1 HEAD plus 64 record attributes `0x0100–0x013F`), the 180 s
+diagnostic ADC session and the diagnostic counters. Only the production
+battery measurement (200 ms settle + 4 × 4 ADC samples every 6 h) and normal
+reporting remain. `WATER_REPORT_CFG_VERSION` stays 4, so the reporting
+configuration stored in NV is preserved; bindings were not changed and NV was
+preserved during flashing (the five bindings to the current coordinator
+remain).
+
+The SDK patch is stored in
+[`patches/bdb_Reporting.c.patch`](patches/bdb_Reporting.c.patch) and applies to
+`Components/stack/bdb/bdb_Reporting.c` in a clean Z-Stack 3.0.2 tree.
 
 ---
 
@@ -297,6 +326,31 @@ Both totals can be set once from ZHA so HA matches the mechanical meter. Open th
 | `123.456 m³` | `123456000` |
 
 Both paths set the accumulated volume, recompute the other representation, persist to NV immediately and queue a Metering report. The pulse counter is not reset.
+
+With `zha_toolkit`, open the P0.1 window first and run one `attr_write` per endpoint (cold = 8, hot = 9), for example through a script:
+
+```yaml
+sequence:
+  - service: zha_toolkit.attr_write
+    data:
+      ieee: 00:12:4b:00:07:de:fe:e1
+      endpoint: 8          # cold; use 9 for hot
+      cluster: 0x000C
+      attribute: 0x0055
+      attr_type: 0x39      # single (litres)
+      attr_val: 12345.0    # m³ × 1000
+  - service: zha_toolkit.attr_write
+    data:
+      ieee: 00:12:4b:00:07:de:fe:e1
+      endpoint: 9
+      cluster: 0x000C
+      attribute: 0x0055
+      attr_type: 0x39
+      attr_val: 678.0
+mode: single
+```
+
+Alternatively use cluster `0x0702`, attribute `0x0000`, `attr_type: 0x25` (uint48) and the value in millilitres (`m³ × 1 000 000`).
 
 Limits: the maximum is `4 000 000 000` mL (`4 000 000 L` = `4000 m³`); larger values are rejected. Values below zero, NaN and infinity are rejected.
 
@@ -445,6 +499,12 @@ Check that the combined image included pages 121–126 and that page 127 was not
 
 **Firmware update erased the network**
 `EPV` always performs a mass erase. Use the combined-HEX procedure above to restore the network in the same operation.
+
+**Battery entity stuck at 15 % while a direct read returns 199**
+This was the shared `gAttrDataValue` bug in `bdb_RepReport()` described under
+"Reporting". Update the firmware (with NV preserved); `zha_toolkit` raw reads
+do not refresh the Zigpy cache. The `0x0FF0` diagnostic cluster may remain in
+the ZHA cache until the next re-interview and is harmless.
 
 ---
 

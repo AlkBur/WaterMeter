@@ -207,6 +207,8 @@ static uint8  waterMeter_LowVoltSavePending;
 static uint32 waterMeter_DiagUntil;
 static uint32 waterMeter_PairUntil;
 static uint8  waterMeter_SleepHeld;
+static uint8  waterMeter_DiagWindow;
+static uint8  waterMeter_PairWindow;
 
 /* Battery measurement session. The measurement is split into OSAL steps
  * so that no blocking delay is used between the settle time and the four
@@ -228,6 +230,8 @@ static uint32 waterMeter_BattStartMs;
  */
 static uint32 waterMeter_LastNvMs;
 static uint32 waterMeter_LastRadioMs;
+
+static uint8  waterMeter_BatteryPending;
 
 /*********************************************************************
  * LOCAL FUNCTIONS
@@ -270,6 +274,8 @@ static void zclSampleApp_BatteryWarningCB( uint8 voltLevel);
 static void waterMeter_GpioInit( void );
 static void waterMeter_SleepHoldInit( void );
 static void waterMeter_SleepHoldUpdate( void );
+static uint8 waterMeter_DiagWindowActive( uint32 now );
+static uint8 waterMeter_PairWindowActive( uint32 now );
 static uint8 waterMeter_BatteryGate( uint32 now, uint8 ignoreTemporary );
 static void waterMeter_BatteryRequest( void );
 static void waterMeter_BatteryStep( void );
@@ -1339,10 +1345,80 @@ HAL_ISR_FUNCTION( zclGenericApp_P1Isr, P1INT_VECTOR )
 static void waterMeter_SleepHoldInit( void )
 {
   waterMeter_DiagUntil = osal_GetSystemClock() + WATER_DIAG_AWAKE_MS;
+  waterMeter_DiagWindow = TRUE;
   waterMeter_PairUntil = 0;
+  waterMeter_PairWindow = FALSE;
   waterMeter_SleepHeld = FALSE;
 
   waterMeter_SleepHoldUpdate();
+}
+
+/*********************************************************************
+ * @fn      waterMeter_DiagWindowActive
+ *
+ * @brief   Wrap-safe check for the post-reset diagnostic window. The
+ *          explicit flag distinguishes "no window" from a zero deadline.
+ *          An expired window is cleared, so it cannot become active
+ *          again after osal_systemClock wraps.
+ */
+static uint8 waterMeter_DiagWindowActive( uint32 now )
+{
+  uint32 delta;
+
+  if ( (waterMeter_DiagWindow == FALSE) || (waterMeter_DiagUntil == 0) )
+  {
+    waterMeter_DiagWindow = FALSE;
+    waterMeter_DiagUntil = 0;
+    return FALSE;
+  }
+
+  delta = waterMeter_DiagUntil - now;
+
+  /* The window is at most WATER_DIAG_AWAKE_MS long. Bounding the
+   * remaining value also rejects a stale deadline that is far in the
+   * past: after the 32-bit clock advances by more than the window, the
+   * wrapped difference is larger than the window length.
+   */
+  if ( (delta != 0) && (delta <= WATER_DIAG_AWAKE_MS) )
+  {
+    return TRUE;
+  }
+
+  waterMeter_DiagUntil = 0;
+  waterMeter_DiagWindow = FALSE;
+  return FALSE;
+}
+
+/*********************************************************************
+ * @fn      waterMeter_PairWindowActive
+ *
+ * @brief   Wrap-safe check for the P0.1 pairing window, with the same
+ *          clear-on-expiry semantics as the diagnostic window.
+ */
+static uint8 waterMeter_PairWindowActive( uint32 now )
+{
+  uint32 delta;
+
+  if ( (waterMeter_PairWindow == FALSE) || (waterMeter_PairUntil == 0) )
+  {
+    waterMeter_PairWindow = FALSE;
+    waterMeter_PairUntil = 0;
+    return FALSE;
+  }
+
+  delta = waterMeter_PairUntil - now;
+
+  /* Same bound as the diagnostic window: a stale deadline far in the
+   * past must not look like an active 180-second window.
+   */
+  if ( (delta != 0) && (delta <= WATER_PAIR_AWAKE_MS) )
+  {
+    return TRUE;
+  }
+
+  waterMeter_PairUntil = 0;
+  waterMeter_PairWindow = FALSE;
+  return FALSE;
 }
 
 /*********************************************************************
@@ -1360,12 +1436,12 @@ static void waterMeter_SleepHoldUpdate( void )
   uint32 remaining = 0;
   uint32 candidate;
 
-  if ( (int32)(waterMeter_DiagUntil - now) > 0 )
+  if ( waterMeter_DiagWindowActive( now ) )
   {
     remaining = waterMeter_DiagUntil - now;
   }
 
-  if ( (int32)(waterMeter_PairUntil - now) > 0 )
+  if ( waterMeter_PairWindowActive( now ) )
   {
     candidate = waterMeter_PairUntil - now;
     if ( candidate > remaining )
@@ -1467,8 +1543,13 @@ static uint8 waterMeter_BatteryGate( uint32 now, uint8 ignoreTemporary )
  */
 static void waterMeter_BatteryRequest( void )
 {
+  /* Coalesce a request that arrives while another measurement owns the
+   * ADC. The pending flag is consumed by BatteryFinish(); the request is
+   * never silently dropped.
+   */
   if ( waterMeter_BattState != WATER_BATT_IDLE )
   {
+    waterMeter_BatteryPending = TRUE;
     return;
   }
 
@@ -1493,6 +1574,11 @@ static void waterMeter_BatteryStep( void )
   uint32 sum;
   uint8  i;
   uint8  deferTimedOut;
+
+  if ( waterMeter_BattState == WATER_BATT_IDLE )
+  {
+    return;   /* stale WATER_EVT_BATTERY_STEP */
+  }
 
   deferTimedOut = ((uint32)(now - waterMeter_BattStartMs) >=
                    WATER_BATTERY_DEFER_MAX_MS) ? TRUE : FALSE;
@@ -1657,6 +1743,13 @@ static void waterMeter_BatteryFinish( void )
   }
 
   waterMeter_BattState = WATER_BATT_IDLE;
+
+  if ( waterMeter_BatteryPending )
+  {
+    waterMeter_BatteryPending = FALSE;
+    waterMeter_BatteryRequest();
+  }
+
   waterMeter_SleepHoldUpdate();
 }
 
@@ -1879,11 +1972,13 @@ static void zclGenericApp_StartPairing( void )
      * device without a power cycle.
      */
     waterMeter_PairUntil = osal_GetSystemClock() + WATER_PAIR_AWAKE_MS;
+    waterMeter_PairWindow = TRUE;
     waterMeter_SleepHoldUpdate();
     return;
   }
 
   waterMeter_PairUntil = osal_GetSystemClock() + WATER_PAIR_AWAKE_MS;
+  waterMeter_PairWindow = TRUE;
   waterMeter_SleepHoldUpdate();
 
   bdb_StartCommissioning( BDB_COMMISSIONING_MODE_NWK_STEERING );
@@ -2596,6 +2691,7 @@ static void zclGenericApp_ProcessCommissioningStatus(bdbCommissioningModeMsg_t *
          * the reporting bindings exist.
          */
         waterMeter_PairUntil = 0;
+        waterMeter_PairWindow = FALSE;
         waterMeter_SleepHoldUpdate();
         zclGenericApp_EnsureBindings();
 
