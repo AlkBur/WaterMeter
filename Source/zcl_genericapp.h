@@ -252,9 +252,14 @@ extern "C"
 #define WATER_BATTERY_REPORT_MIN_S          3600
 #define WATER_BATTERY_REPORT_MAX_S          43200
 
-/* Application NV items (range 0x0401 - 0x0FFF). */
-#define WATER_NV_ID_A                       0x0410
-#define WATER_NV_ID_B                       0x0411
+/* Application NV items (range 0x0401 - 0x0FFF).
+ * v2 records (0x0413/0x0414) store exact uint48 millilitre sums.
+ * v1 records (0x0410/0x0411) are read only for migration and are not deleted.
+ */
+#define WATER_NV_ID_A                       0x0413
+#define WATER_NV_ID_B                       0x0414
+#define WATER_NV_V1_ID_A                    0x0410
+#define WATER_NV_V1_ID_B                    0x0411
 #define WATER_NV_ID_CFG_VER                 0x0412
 
 /* Bump this when the reporting configuration must be rebuilt.
@@ -264,19 +269,36 @@ extern "C"
 #define WATER_REPORT_CFG_VERSION            4
 
 #define WATER_NV_MAGIC                      0x57415452UL  /* "WATR" */
-#define WATER_NV_VERSION                    1
-#define WATER_NV_RECORD_SIZE                34
+#define WATER_NV_VERSION                    2
+#define WATER_NV_RECORD_SIZE                40
 
 #define WATER_NV_OFF_MAGIC                  0
 #define WATER_NV_OFF_VERSION                4
 #define WATER_NV_OFF_SEQ                    6
-#define WATER_NV_OFF_COLD_PULSES            8
-#define WATER_NV_OFF_HOT_PULSES             12
-#define WATER_NV_OFF_COLD_TOTAL             16
-#define WATER_NV_OFF_HOT_TOTAL              20
-#define WATER_NV_OFF_COLD_K                 24
-#define WATER_NV_OFF_HOT_K                  28
-#define WATER_NV_OFF_CRC                    32
+#define WATER_NV_OFF_COLD_PULSES            10
+#define WATER_NV_OFF_HOT_PULSES             14
+#define WATER_NV_OFF_COLD_SUM               18
+#define WATER_NV_OFF_HOT_SUM                24
+#define WATER_NV_OFF_COLD_K                 30
+#define WATER_NV_OFF_HOT_K                  34
+#define WATER_NV_OFF_CRC                    38
+
+/* Legacy v1 layout, read only for migration. seq (6..9) overlapped
+ * coldPulses (8..11) in v1; keep the old offsets to read stored records.
+ */
+#define WATER_NV_V1_VERSION                 1
+#define WATER_NV_V1_RECORD_SIZE             34
+
+#define WATER_NV_V1_OFF_MAGIC               0
+#define WATER_NV_V1_OFF_VERSION             4
+#define WATER_NV_V1_OFF_SEQ                 6
+#define WATER_NV_V1_OFF_COLD_PULSES         8
+#define WATER_NV_V1_OFF_HOT_PULSES          12
+#define WATER_NV_V1_OFF_COLD_TOTAL          16
+#define WATER_NV_V1_OFF_HOT_TOTAL           20
+#define WATER_NV_V1_OFF_COLD_K              24
+#define WATER_NV_V1_OFF_HOT_K               28
+#define WATER_NV_V1_OFF_CRC                 32
 
 /*********************************************************************
  * MACROS

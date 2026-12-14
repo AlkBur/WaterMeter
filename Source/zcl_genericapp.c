@@ -127,8 +127,9 @@ uint8 gPermitDuration = 0;    // permit joining default to disabled
 
 devStates_t zclGenericApp_NwkState = DEV_INIT;
 
-/* Persistent water meter state. PresentValue attributes point directly at
- * the total liters variables, so updating them updates the readable value.
+/* Persistent water meter state. The exact uint48 millilitre summation is
+ * primary; waterMeter_*TotalLiters is the float32 PresentValue representation
+ * derived from it.
  */
 uint32 waterMeter_ColdPulses;
 uint32 waterMeter_HotPulses;
@@ -304,15 +305,21 @@ static void   waterMeter_PutU32( uint8 *p, uint32 v );
 static uint32 waterMeter_GetU32( const uint8 *p );
 static void   waterMeter_PutF32( uint8 *p, float f );
 static float  waterMeter_GetF32( const uint8 *p );
-static uint8  waterMeter_RecordValid( const uint8 *buf, uint32 *seq );
-static void   waterMeter_ApplyRecord( const uint8 *buf );
+static uint8  waterMeter_RecordValidV2( const uint8 *buf, uint32 *seq );
+static uint8  waterMeter_RecordValidV1( const uint8 *buf, uint32 *seq );
+static void   waterMeter_ApplyV2Record( const uint8 *buf );
+static void   waterMeter_ApplyV1Record( const uint8 *buf );
 static void   waterMeter_NvLoad( void );
 static void   waterMeter_NvSave( uint8 force );
+static uint8  waterMeter_FloatFiniteNonNeg( float value );
+static float  waterMeter_U48ToFloatLiters( const uint8 *sum );
+static void   waterMeter_U48AddSat( uint8 *sum, uint32 addMl );
+static uint8  waterMeter_FloatLitersToU48Ml( float value, uint8 *sum );
+static void   waterMeter_FloatLitersToU48MlClamped( float value, uint8 *sum );
 
 #ifdef BDB_REPORTING
 static uint8  waterMeter_SendMeteringReport( uint8 channel );
 #endif
-static void   waterMeter_UpdateSummation( uint8 channel );
 static void   waterMeter_MarkMeterReport( uint8 channel );
 
 /* Resolution read/write callbacks (one per endpoint because the SDK
@@ -436,36 +443,204 @@ static float waterMeter_GetF32( const uint8 *p )
   return f;
 }
 
-static uint8 waterMeter_RecordValid( const uint8 *buf, uint32 *seq )
+static uint8 waterMeter_FloatFiniteNonNeg( float value )
+{
+  union
+  {
+    float  f;
+    uint32 u;
+  } v;
+
+  v.f = value;
+  if ( (v.u & 0x80000000UL) != 0 )
+  {
+    return FALSE;   /* negative or -0.0 */
+  }
+  if ( (v.u & 0x7F800000UL) == 0x7F800000UL )
+  {
+    return FALSE;   /* NaN or infinity */
+  }
+  return TRUE;
+}
+
+static float waterMeter_U48ToFloatLiters( const uint8 *sum )
+{
+  uint16 w0, w1, w2;
+  float  ml;
+
+  w0 = (uint16)sum[0] | ((uint16)sum[1] << 8);
+  w1 = (uint16)sum[2] | ((uint16)sum[3] << 8);
+  w2 = (uint16)sum[4] | ((uint16)sum[5] << 8);
+  ml = (float)w2 * 4294967296.0f + (float)w1 * 65536.0f + (float)w0;
+  return ml / 1000.0f;
+}
+
+static void waterMeter_U48AddSat( uint8 *sum, uint32 addMl )
+{
+  uint32 w0, w1, w2;
+  uint32 t, carry;
+
+  w0 = (uint32)sum[0] | ((uint32)sum[1] << 8);
+  w1 = (uint32)sum[2] | ((uint32)sum[3] << 8);
+  w2 = (uint32)sum[4] | ((uint32)sum[5] << 8);
+
+  t = w0 + (addMl & 0xFFFFUL);
+  w0 = t & 0xFFFFUL;
+  carry = t >> 16;
+  t = w1 + ((addMl >> 16) & 0xFFFFUL) + carry;
+  w1 = t & 0xFFFFUL;
+  carry = t >> 16;
+  t = w2 + carry;
+  if ( t > 0xFFFFUL )
+  {
+    w0 = 0xFFFFUL;
+    w1 = 0xFFFFUL;
+    w2 = 0xFFFFUL;
+  }
+  else
+  {
+    w2 = t;
+  }
+
+  sum[0] = (uint8)w0;
+  sum[1] = (uint8)(w0 >> 8);
+  sum[2] = (uint8)w1;
+  sum[3] = (uint8)(w1 >> 8);
+  sum[4] = (uint8)w2;
+  sum[5] = (uint8)(w2 >> 8);
+}
+
+/* Convert float litres to a uint48 millilitre sum.
+ * Returns TRUE on success; FALSE for NaN/Inf, negative values or overflow.
+ * Rounding is to the nearest millilitre of the float32 value.
+ */
+static uint8 waterMeter_FloatLitersToU48Ml( float value, uint8 *sum )
+{
+  float  scaled;
+  float  rem;
+  float  frac;
+  uint32 hi, lo, extra;
+  uint32 t0, t1;
+  uint32 p0, p1, p2;
+
+  if ( !waterMeter_FloatFiniteNonNeg( value ) )
+  {
+    return FALSE;
+  }
+
+  scaled = value / 4294967296.0f;
+  if ( scaled >= 66.0f )
+  {
+    return FALSE;
+  }
+  hi = (uint32)scaled;
+  rem = value - ((float)hi * 4294967296.0f);
+  if ( rem >= 4294967296.0f )
+  {
+    return FALSE;
+  }
+  lo = (uint32)rem;
+  frac = rem - (float)lo;
+  if ( frac < 0.0f )
+  {
+    frac = 0.0f;
+  }
+  extra = (uint32)(frac * 1000.0f + 0.5f);
+
+  /* lo * 1000 as three 16-bit limbs */
+  t0 = (lo & 0xFFFFUL) * 1000UL;
+  t1 = (lo >> 16) * 1000UL;
+  p0 = t0 & 0xFFFFUL;
+  p1 = (t0 >> 16) + (t1 & 0xFFFFUL);
+  p2 = (t1 >> 16) + (p1 >> 16);
+  p1 &= 0xFFFFUL;
+
+  /* litres above 2^32 contribute hi * 1000 to the high limb */
+  p2 += hi * 1000UL;
+  if ( p2 > 0xFFFFUL )
+  {
+    return FALSE;
+  }
+
+  p0 += extra;
+  if ( p0 > 0xFFFFUL )
+  {
+    p0 &= 0xFFFFUL;
+    p1++;
+    if ( p1 > 0xFFFFUL )
+    {
+      p1 &= 0xFFFFUL;
+      p2++;
+      if ( p2 > 0xFFFFUL )
+      {
+        return FALSE;
+      }
+    }
+  }
+
+  sum[0] = (uint8)p0;
+  sum[1] = (uint8)(p0 >> 8);
+  sum[2] = (uint8)p1;
+  sum[3] = (uint8)(p1 >> 8);
+  sum[4] = (uint8)p2;
+  sum[5] = (uint8)(p2 >> 8);
+  return TRUE;
+}
+
+static void waterMeter_FloatLitersToU48MlClamped( float value, uint8 *sum )
+{
+  if ( !waterMeter_FloatFiniteNonNeg( value ) )
+  {
+    osal_memset( sum, 0, 6 );
+  }
+  else if ( !waterMeter_FloatLitersToU48Ml( value, sum ) )
+  {
+    osal_memset( sum, 0xFF, 6 );
+  }
+}
+
+static uint8 waterMeter_NvCrcValid( const uint8 *buf, uint16 len )
 {
   uint16 crc;
+
+  crc = (uint16)buf[len] | ((uint16)buf[len + 1] << 8);
+  return ( crc == waterMeter_Crc16( buf, len ) ) ? TRUE : FALSE;
+}
+
+static uint8 waterMeter_NvKValid( const uint8 *buf, uint16 offColdK, uint16 offHotK )
+{
+  float kCold;
+  float kHot;
+
+  kCold = waterMeter_GetF32( buf + offColdK );
+  kHot  = waterMeter_GetF32( buf + offHotK );
+  if ( !(kCold > 0.0f && kCold <= WATER_LITERS_PER_PULSE_MAX) ||
+       !(kHot  > 0.0f && kHot  <= WATER_LITERS_PER_PULSE_MAX) )
+  {
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static uint8 waterMeter_RecordValidV2( const uint8 *buf, uint32 *seq )
+{
   uint16 version;
-  float  kCold;
-  float  kHot;
 
   if ( waterMeter_GetU32( buf + WATER_NV_OFF_MAGIC ) != WATER_NV_MAGIC )
   {
     return FALSE;
   }
-
   version = (uint16)buf[WATER_NV_OFF_VERSION] |
             ((uint16)buf[WATER_NV_OFF_VERSION + 1] << 8);
   if ( version != WATER_NV_VERSION )
   {
     return FALSE;
   }
-
-  crc = (uint16)buf[WATER_NV_OFF_CRC] |
-        ((uint16)buf[WATER_NV_OFF_CRC + 1] << 8);
-  if ( crc != waterMeter_Crc16( buf, WATER_NV_OFF_CRC ) )
+  if ( !waterMeter_NvCrcValid( buf, WATER_NV_OFF_CRC ) )
   {
     return FALSE;
   }
-
-  kCold = waterMeter_GetF32( buf + WATER_NV_OFF_COLD_K );
-  kHot  = waterMeter_GetF32( buf + WATER_NV_OFF_HOT_K );
-  if ( !(kCold > 0.0f && kCold <= WATER_LITERS_PER_PULSE_MAX) ||
-       !(kHot  > 0.0f && kHot  <= WATER_LITERS_PER_PULSE_MAX) )
+  if ( !waterMeter_NvKValid( buf, WATER_NV_OFF_COLD_K, WATER_NV_OFF_HOT_K ) )
   {
     return FALSE;
   }
@@ -474,64 +649,175 @@ static uint8 waterMeter_RecordValid( const uint8 *buf, uint32 *seq )
   return TRUE;
 }
 
-static void waterMeter_ApplyRecord( const uint8 *buf )
+static uint8 waterMeter_RecordValidV1( const uint8 *buf, uint32 *seq )
 {
-  waterMeter_ColdPulses         = waterMeter_GetU32( buf + WATER_NV_OFF_COLD_PULSES );
-  waterMeter_HotPulses          = waterMeter_GetU32( buf + WATER_NV_OFF_HOT_PULSES );
-  waterMeter_ColdTotalLiters    = waterMeter_GetF32( buf + WATER_NV_OFF_COLD_TOTAL );
-  waterMeter_HotTotalLiters     = waterMeter_GetF32( buf + WATER_NV_OFF_HOT_TOTAL );
+  uint16 version;
+
+  if ( waterMeter_GetU32( buf + WATER_NV_V1_OFF_MAGIC ) != WATER_NV_MAGIC )
+  {
+    return FALSE;
+  }
+  version = (uint16)buf[WATER_NV_V1_OFF_VERSION] |
+            ((uint16)buf[WATER_NV_V1_OFF_VERSION + 1] << 8);
+  if ( version != WATER_NV_V1_VERSION )
+  {
+    return FALSE;
+  }
+  if ( !waterMeter_NvCrcValid( buf, WATER_NV_V1_OFF_CRC ) )
+  {
+    return FALSE;
+  }
+  if ( !waterMeter_NvKValid( buf, WATER_NV_V1_OFF_COLD_K, WATER_NV_V1_OFF_HOT_K ) )
+  {
+    return FALSE;
+  }
+
+  /* Legacy read at offset 6, including the historical overlap with
+   * coldPulses in the upper 16 bits. Kept only for v1 selection. */
+  *seq = waterMeter_GetU32( buf + WATER_NV_V1_OFF_SEQ );
+  return TRUE;
+}
+
+static void waterMeter_ApplyV2Record( const uint8 *buf )
+{
+  waterMeter_ColdPulses = waterMeter_GetU32( buf + WATER_NV_OFF_COLD_PULSES );
+  waterMeter_HotPulses  = waterMeter_GetU32( buf + WATER_NV_OFF_HOT_PULSES );
+  osal_memcpy( waterMeter_ColdSummation, buf + WATER_NV_OFF_COLD_SUM, 6 );
+  osal_memcpy( waterMeter_HotSummation,  buf + WATER_NV_OFF_HOT_SUM,  6 );
   waterMeter_ColdLitersPerPulse = waterMeter_GetF32( buf + WATER_NV_OFF_COLD_K );
   waterMeter_HotLitersPerPulse  = waterMeter_GetF32( buf + WATER_NV_OFF_HOT_K );
+  waterMeter_ColdTotalLiters = waterMeter_U48ToFloatLiters( waterMeter_ColdSummation );
+  waterMeter_HotTotalLiters  = waterMeter_U48ToFloatLiters( waterMeter_HotSummation );
+}
+
+static void waterMeter_ApplyV1Record( const uint8 *buf )
+{
+  float coldTotal;
+  float hotTotal;
+
+  coldTotal = waterMeter_GetF32( buf + WATER_NV_V1_OFF_COLD_TOTAL );
+  hotTotal  = waterMeter_GetF32( buf + WATER_NV_V1_OFF_HOT_TOTAL );
+
+  waterMeter_ColdPulses = waterMeter_GetU32( buf + WATER_NV_V1_OFF_COLD_PULSES );
+  waterMeter_HotPulses  = waterMeter_GetU32( buf + WATER_NV_V1_OFF_HOT_PULSES );
+  waterMeter_ColdLitersPerPulse = waterMeter_GetF32( buf + WATER_NV_V1_OFF_COLD_K );
+  waterMeter_HotLitersPerPulse  = waterMeter_GetF32( buf + WATER_NV_V1_OFF_HOT_K );
+
+  waterMeter_FloatLitersToU48MlClamped( coldTotal, waterMeter_ColdSummation );
+  waterMeter_FloatLitersToU48MlClamped( hotTotal,  waterMeter_HotSummation );
+  waterMeter_ColdTotalLiters = waterMeter_U48ToFloatLiters( waterMeter_ColdSummation );
+  waterMeter_HotTotalLiters  = waterMeter_U48ToFloatLiters( waterMeter_HotSummation );
 }
 
 static void waterMeter_NvLoad( void )
 {
-  uint8  bufA[WATER_NV_RECORD_SIZE];
-  uint8  bufB[WATER_NV_RECORD_SIZE];
-  uint8  okA = FALSE;
-  uint8  okB = FALSE;
-  uint32 seqA = 0;
-  uint32 seqB = 0;
+  uint8  bufA2[WATER_NV_RECORD_SIZE];
+  uint8  bufB2[WATER_NV_RECORD_SIZE];
+  uint8  bufA1[WATER_NV_V1_RECORD_SIZE];
+  uint8  bufB1[WATER_NV_V1_RECORD_SIZE];
+  uint8  okA2 = FALSE;
+  uint8  okB2 = FALSE;
+  uint8  okA1 = FALSE;
+  uint8  okB1 = FALSE;
+  uint8  applied = FALSE;
+  uint8  migratedV1 = FALSE;
+  uint32 seqA2 = 0;
+  uint32 seqB2 = 0;
+  uint32 seqA1 = 0;
+  uint32 seqB1 = 0;
 
   (void)osal_nv_item_init( WATER_NV_ID_A, WATER_NV_RECORD_SIZE, NULL );
   (void)osal_nv_item_init( WATER_NV_ID_B, WATER_NV_RECORD_SIZE, NULL );
+  (void)osal_nv_item_init( WATER_NV_V1_ID_A, WATER_NV_V1_RECORD_SIZE, NULL );
+  (void)osal_nv_item_init( WATER_NV_V1_ID_B, WATER_NV_V1_RECORD_SIZE, NULL );
 
   if ( (osal_nv_item_len( WATER_NV_ID_A ) == WATER_NV_RECORD_SIZE) &&
-       (osal_nv_read( WATER_NV_ID_A, 0, WATER_NV_RECORD_SIZE, bufA ) == SUCCESS) )
+       (osal_nv_read( WATER_NV_ID_A, 0, WATER_NV_RECORD_SIZE, bufA2 ) == SUCCESS) )
   {
-    okA = waterMeter_RecordValid( bufA, &seqA );
+    okA2 = waterMeter_RecordValidV2( bufA2, &seqA2 );
   }
-
   if ( (osal_nv_item_len( WATER_NV_ID_B ) == WATER_NV_RECORD_SIZE) &&
-       (osal_nv_read( WATER_NV_ID_B, 0, WATER_NV_RECORD_SIZE, bufB ) == SUCCESS) )
+       (osal_nv_read( WATER_NV_ID_B, 0, WATER_NV_RECORD_SIZE, bufB2 ) == SUCCESS) )
   {
-    okB = waterMeter_RecordValid( bufB, &seqB );
+    okB2 = waterMeter_RecordValidV2( bufB2, &seqB2 );
   }
 
-  if ( okA && (!okB || (seqA >= seqB)) )
+  if ( okA2 || okB2 )
   {
-    waterMeter_ApplyRecord( bufA );
-    waterMeter_NvNewestId = WATER_NV_ID_A;
-    waterMeter_NvSeq      = seqA;
-  }
-  else if ( okB )
-  {
-    waterMeter_ApplyRecord( bufB );
-    waterMeter_NvNewestId = WATER_NV_ID_B;
-    waterMeter_NvSeq      = seqB;
+    /* v2 records take priority; v1 is never compared with v2. */
+    if ( okA2 && okB2 )
+    {
+      if ( (int32)(seqA2 - seqB2) >= 0 )
+      {
+        waterMeter_ApplyV2Record( bufA2 );
+        waterMeter_NvNewestId = WATER_NV_ID_A;
+        waterMeter_NvSeq = seqA2;
+      }
+      else
+      {
+        waterMeter_ApplyV2Record( bufB2 );
+        waterMeter_NvNewestId = WATER_NV_ID_B;
+        waterMeter_NvSeq = seqB2;
+      }
+    }
+    else if ( okA2 )
+    {
+      waterMeter_ApplyV2Record( bufA2 );
+      waterMeter_NvNewestId = WATER_NV_ID_A;
+      waterMeter_NvSeq = seqA2;
+    }
+    else
+    {
+      waterMeter_ApplyV2Record( bufB2 );
+      waterMeter_NvNewestId = WATER_NV_ID_B;
+      waterMeter_NvSeq = seqB2;
+    }
+    applied = TRUE;
   }
   else
   {
-    /* First boot: start from zero volume with the required default
-     * coefficient of 10 liters per pulse for both channels.
-     */
+    if ( (osal_nv_item_len( WATER_NV_V1_ID_A ) == WATER_NV_V1_RECORD_SIZE) &&
+         (osal_nv_read( WATER_NV_V1_ID_A, 0, WATER_NV_V1_RECORD_SIZE, bufA1 ) == SUCCESS) )
+    {
+      okA1 = waterMeter_RecordValidV1( bufA1, &seqA1 );
+    }
+    if ( (osal_nv_item_len( WATER_NV_V1_ID_B ) == WATER_NV_V1_RECORD_SIZE) &&
+         (osal_nv_read( WATER_NV_V1_ID_B, 0, WATER_NV_V1_RECORD_SIZE, bufB1 ) == SUCCESS) )
+    {
+      okB1 = waterMeter_RecordValidV1( bufB1, &seqB1 );
+    }
+
+    if ( okA1 || okB1 )
+    {
+      /* Legacy selection rule (seqA >= seqB), only among v1 records. */
+      if ( okA1 && (!okB1 || (seqA1 >= seqB1)) )
+      {
+        waterMeter_ApplyV1Record( bufA1 );
+      }
+      else
+      {
+        waterMeter_ApplyV1Record( bufB1 );
+      }
+      /* v1 seq is not compared with v2; start the v2 sequence fresh. */
+      waterMeter_NvSeq = 0;
+      waterMeter_NvNewestId = WATER_NV_ID_B; /* first v2 save writes A */
+      migratedV1 = TRUE;
+      applied = TRUE;
+    }
+  }
+
+  if ( !applied )
+  {
+    /* First boot: zero volume and the default 10 litres per pulse. */
     waterMeter_ColdPulses         = 0;
     waterMeter_HotPulses          = 0;
+    osal_memset( waterMeter_ColdSummation, 0, 6 );
+    osal_memset( waterMeter_HotSummation, 0, 6 );
     waterMeter_ColdTotalLiters    = 0.0f;
     waterMeter_HotTotalLiters     = 0.0f;
     waterMeter_ColdLitersPerPulse = WATER_LITERS_PER_PULSE_DEFAULT;
     waterMeter_HotLitersPerPulse  = WATER_LITERS_PER_PULSE_DEFAULT;
-    waterMeter_NvNewestId         = WATER_NV_ID_A;
+    waterMeter_NvNewestId         = WATER_NV_ID_B;
     waterMeter_NvSeq              = 0;
   }
 
@@ -539,9 +825,11 @@ static void waterMeter_NvLoad( void )
   waterMeter_PulsesSinceSave = 0;
   waterMeter_LastSaveMs      = osal_GetSystemClock();
 
-  /* Publish the restored totals through the Metering attributes. */
-  waterMeter_UpdateSummation( WATER_CH_COLD );
-  waterMeter_UpdateSummation( WATER_CH_HOT );
+  if ( migratedV1 )
+  {
+    waterMeter_NvDirty = TRUE;
+    waterMeter_NvSave( TRUE );
+  }
 }
 
 static void waterMeter_NvSave( uint8 force )
@@ -572,14 +860,15 @@ static void waterMeter_NvSave( uint8 force )
 
   waterMeter_NvSeq++;
 
+  osal_memset( buf, 0, sizeof(buf) );
   waterMeter_PutU32( buf + WATER_NV_OFF_MAGIC, WATER_NV_MAGIC );
   buf[WATER_NV_OFF_VERSION]     = (uint8)(WATER_NV_VERSION);
   buf[WATER_NV_OFF_VERSION + 1] = (uint8)(WATER_NV_VERSION >> 8);
   waterMeter_PutU32( buf + WATER_NV_OFF_SEQ, waterMeter_NvSeq );
   waterMeter_PutU32( buf + WATER_NV_OFF_COLD_PULSES, waterMeter_ColdPulses );
   waterMeter_PutU32( buf + WATER_NV_OFF_HOT_PULSES, waterMeter_HotPulses );
-  waterMeter_PutF32( buf + WATER_NV_OFF_COLD_TOTAL, waterMeter_ColdTotalLiters );
-  waterMeter_PutF32( buf + WATER_NV_OFF_HOT_TOTAL, waterMeter_HotTotalLiters );
+  osal_memcpy( buf + WATER_NV_OFF_COLD_SUM, waterMeter_ColdSummation, 6 );
+  osal_memcpy( buf + WATER_NV_OFF_HOT_SUM, waterMeter_HotSummation, 6 );
   waterMeter_PutF32( buf + WATER_NV_OFF_COLD_K, waterMeter_ColdLitersPerPulse );
   waterMeter_PutF32( buf + WATER_NV_OFF_HOT_K, waterMeter_HotLitersPerPulse );
 
@@ -587,7 +876,7 @@ static void waterMeter_NvSave( uint8 force )
   buf[WATER_NV_OFF_CRC]     = (uint8)(crc);
   buf[WATER_NV_OFF_CRC + 1] = (uint8)(crc >> 8);
 
-  /* Alternate A/B slots. The inactive slot holds the older sequence. */
+  /* Alternate A/B v2 slots. The inactive slot holds the older sequence. */
   id = (waterMeter_NvNewestId == WATER_NV_ID_A) ? WATER_NV_ID_B : WATER_NV_ID_A;
 
   /* osal_nv_write() calls OnBoard_CheckVoltage(), which can invoke the
@@ -614,51 +903,6 @@ static void waterMeter_NvSave( uint8 force )
    */
   waterMeter_LastNvMs      = osal_GetSystemClock();
   waterMeter_NvWriteActive = FALSE;
-}
-
-/*********************************************************************
- * @fn      waterMeter_UpdateSummation
- *
- * @brief   Recompute the uint48 millilitre summation for one channel
- *          from its accumulated litre total.
- */
-static void waterMeter_UpdateSummation( uint8 channel )
-{
-  float  liters;
-  uint8 *dst;
-  uint32 ml;
-
-  if ( channel == WATER_CH_COLD )
-  {
-    liters = waterMeter_ColdTotalLiters;
-    dst    = waterMeter_ColdSummation;
-  }
-  else
-  {
-    liters = waterMeter_HotTotalLiters;
-    dst    = waterMeter_HotSummation;
-  }
-
-  if ( !(liters > 0.0f) )
-  {
-    ml = 0;
-  }
-  else if ( liters >= 4000000.0f )
-  {
-    /* 4,000,000 L = 4e9 mL, just below the uint32 limit. */
-    ml = 0xFFFFFFFFUL;
-  }
-  else
-  {
-    ml = (uint32)(liters * 1000.0f + 0.5f);
-  }
-
-  dst[0] = (uint8)(ml);
-  dst[1] = (uint8)(ml >> 8);
-  dst[2] = (uint8)(ml >> 16);
-  dst[3] = (uint8)(ml >> 24);
-  dst[4] = 0;
-  dst[5] = 0;
 }
 
 /*********************************************************************
@@ -1760,30 +2004,37 @@ static void waterMeter_BatteryFinish( void )
  */
 static void waterMeter_CountPulse( uint8 channel )
 {
+  uint8  *pSum;
+  float  *pTotal;
+  float  *pK;
+  uint32  mlPerPulse;
+
   if ( channel == WATER_CH_COLD )
   {
     waterMeter_ColdPulses++;
-    waterMeter_ColdTotalLiters += waterMeter_ColdLitersPerPulse;
-
-#ifdef BDB_REPORTING
-    (void)bdb_RepChangedAttrValue( GENERICAPP_ENDPOINT_COLD,
-                                   ZCL_CLUSTER_ID_GEN_ANALOG_INPUT_BASIC,
-                                   ATTRID_IOV_BASIC_PRESENT_VALUE );
-#endif
+    pSum   = waterMeter_ColdSummation;
+    pTotal = &waterMeter_ColdTotalLiters;
+    pK     = &waterMeter_ColdLitersPerPulse;
   }
   else
   {
     waterMeter_HotPulses++;
-    waterMeter_HotTotalLiters += waterMeter_HotLitersPerPulse;
-
-#ifdef BDB_REPORTING
-    (void)bdb_RepChangedAttrValue( GENERICAPP_ENDPOINT_HOT,
-                                   ZCL_CLUSTER_ID_GEN_ANALOG_INPUT_BASIC,
-                                   ATTRID_IOV_BASIC_PRESENT_VALUE );
-#endif
+    pSum   = waterMeter_HotSummation;
+    pTotal = &waterMeter_HotTotalLiters;
+    pK     = &waterMeter_HotLitersPerPulse;
   }
 
-  waterMeter_UpdateSummation( channel );
+  mlPerPulse = (uint32)((*pK) * 1000.0f + 0.5f);
+  waterMeter_U48AddSat( pSum, mlPerPulse );
+  *pTotal = waterMeter_U48ToFloatLiters( pSum );
+
+#ifdef BDB_REPORTING
+  (void)bdb_RepChangedAttrValue(
+        (channel == WATER_CH_COLD) ? GENERICAPP_ENDPOINT_COLD : GENERICAPP_ENDPOINT_HOT,
+        ZCL_CLUSTER_ID_GEN_ANALOG_INPUT_BASIC,
+        ATTRID_IOV_BASIC_PRESENT_VALUE );
+#endif
+
   waterMeter_MarkMeterReport( channel );
 
   waterMeter_NvDirty = TRUE;
@@ -2082,40 +2333,28 @@ static ZStatus_t zclGenericApp_ResolutionCB( uint8 endpoint, uint16 clusterId, u
 
       case ZCL_OPER_WRITE:
       {
-        uint32 ml;
-
         if ( pValue == NULL )
         {
           return ZCL_STATUS_INVALID_VALUE;
         }
 
-        ml = ((uint32)pValue[0]) |
-             (((uint32)pValue[1]) << 8) |
-             (((uint32)pValue[2]) << 16) |
-             (((uint32)pValue[3]) << 24);
-
-        /* Litres are kept in a float and millilitres in a uint32, so
-         * reject values that cannot be represented.
+        /* Store the exact uint48 millilitre value and derive the float
+         * PresentValue from it.
          */
-        if ( (pValue[4] != 0) || (pValue[5] != 0) || (ml > 4000000000UL) )
-        {
-          return ZCL_STATUS_INVALID_VALUE;
-        }
-
-        /* Store the exact millilitre value and keep the litre total in
-         * sync for future pulses.
-         */
-        pSummation[0] = pValue[0];
-        pSummation[1] = pValue[1];
-        pSummation[2] = pValue[2];
-        pSummation[3] = pValue[3];
-        pSummation[4] = 0;
-        pSummation[5] = 0;
-        *pTotal = (float)ml / 1000.0f;
+        osal_memcpy( pSummation, pValue, 6 );
+        *pTotal = waterMeter_U48ToFloatLiters( pSummation );
 
         waterMeter_NvDirty = TRUE;
         waterMeter_NvSave( TRUE );
         waterMeter_MarkMeterReport( channel );
+
+#ifdef BDB_REPORTING
+        (void)bdb_RepChangedAttrValue(
+              (channel == WATER_CH_COLD) ? GENERICAPP_ENDPOINT_COLD : GENERICAPP_ENDPOINT_HOT,
+              ZCL_CLUSTER_ID_GEN_ANALOG_INPUT_BASIC,
+              ATTRID_IOV_BASIC_PRESENT_VALUE );
+#endif
+
         return ZCL_STATUS_SUCCESS;
       }
 
@@ -2193,14 +2432,15 @@ static ZStatus_t zclGenericApp_HotResolutionCB( uint16 clusterId, uint16 attrId,
  * @brief   Called by the ZCL layer before a direct attribute write.
  *          AnalogInput PresentValue is writable so the reading already
  *          shown by the mechanical meter can be entered from ZHA in
- *          litres. Update the summation, persist it and queue a
- *          Metering report; the ZCL layer then copies the same float
- *          into the total.
+ *          litres. Convert it into the primary uint48 millilitre sum,
+ *          persist it and queue reports; the ZCL layer then copies the
+ *          same float into the total.
  */
 static uint8 zclGenericApp_ValidateWrite( zclAttrRec_t *pAttr, zclWriteRec_t *pWriteRec )
 {
   float  value;
   float *pTotal;
+  uint8 *pSummation;
   uint8  channel;
 
   if ( (pAttr->clusterID != ZCL_CLUSTER_ID_GEN_ANALOG_INPUT_BASIC) ||
@@ -2216,31 +2456,33 @@ static uint8 zclGenericApp_ValidateWrite( zclAttrRec_t *pAttr, zclWriteRec_t *pW
 
   osal_memcpy( &value, pWriteRec->attrData, sizeof(float) );
 
-  /* Reject NaN, infinity, negatives and values beyond the uint32
-   * millilitre range.
-   */
-  if ( !(value >= 0.0f) || (value >= 4000000.0f) )
-  {
-    return FALSE;
-  }
-
   if ( pAttr->attr.dataPtr == (void *)&waterMeter_ColdTotalLiters )
   {
-    channel = WATER_CH_COLD;
-    pTotal  = &waterMeter_ColdTotalLiters;
+    channel    = WATER_CH_COLD;
+    pTotal     = &waterMeter_ColdTotalLiters;
+    pSummation = waterMeter_ColdSummation;
   }
   else if ( pAttr->attr.dataPtr == (void *)&waterMeter_HotTotalLiters )
   {
-    channel = WATER_CH_HOT;
-    pTotal  = &waterMeter_HotTotalLiters;
+    channel    = WATER_CH_HOT;
+    pTotal     = &waterMeter_HotTotalLiters;
+    pSummation = waterMeter_HotSummation;
   }
   else
   {
     return TRUE;
   }
 
+  /* Convert float litres to the exact uint48 millilitre sum. Rejects
+   * NaN/infinity, negative values and values beyond 48 bits. The ZCL
+   * layer copies the same float into pTotal after this callback.
+   */
+  if ( !waterMeter_FloatLitersToU48Ml( value, pSummation ) )
+  {
+    return FALSE;
+  }
+
   *pTotal = value;
-  waterMeter_UpdateSummation( channel );
   waterMeter_NvDirty = TRUE;
   waterMeter_NvSave( TRUE );
   waterMeter_MarkMeterReport( channel );
@@ -2314,8 +2556,6 @@ uint16 zclGenericApp_event_loop( uint8 task_id, uint16 events )
             zclGenericApp_EnsureBindings();
 
             /* Publish the accumulated Metering totals after joining. */
-            waterMeter_UpdateSummation( WATER_CH_COLD );
-            waterMeter_UpdateSummation( WATER_CH_HOT );
             waterMeter_MeterReportPending |= (WATER_CH_COLD_BIT | WATER_CH_HOT_BIT);
             osal_set_event( zclGenericApp_TaskID, WATER_EVT_METER_REPORT );
 

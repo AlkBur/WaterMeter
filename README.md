@@ -352,7 +352,7 @@ mode: single
 
 Alternatively use cluster `0x0702`, attribute `0x0000`, `attr_type: 0x25` (uint48) and the value in millilitres (`m³ × 1 000 000`).
 
-Limits: the maximum is `4 000 000 000` mL (`4 000 000 L` = `4000 m³`); larger values are rejected. Values below zero, NaN and infinity are rejected.
+Limits: the sum is stored as a little-endian `uint48` in millilitres (up to `281 474 976 710 655` mL = `281 474 976.710655` m³). The mechanical register format is 5+3 digits with a step of 0.01 m³ (10 L), so its maximum is `99 999.99` m³ (`99 999 990 000` mL). `PresentValue` is a float32 in litres: above 16 777 m³ it cannot represent every litre (about 8 L steps near 99 999.99 m³), so use Metering `CurrentSummationDelivered` for exact readings. Negative values, NaN and infinity are rejected.
 
 > **Statistics note:** `total_increasing` interprets a large upward change as consumption. If long-term statistics matter, set the reading before statistics accumulate, or adjust/clear the entity statistics afterwards in **Developer tools → Statistics**.
 
@@ -428,8 +428,9 @@ NV layout used by Z-Stack on CC2530:
 |---|---|
 | NV pages | 121–126 (`0x3C800–0x3F7FF`) |
 | Page 127 | secondary IEEE address |
-| Water record A | `0x0410` |
-| Water record B | `0x0411` |
+| Water record A2 (v2) | `0x0413` |
+| Water record B2 (v2) | `0x0414` |
+| Legacy v1 records (read only) | `0x0410` (A1), `0x0411` (B1) |
 | Report configuration version | `0x0412` |
 
 ---
@@ -438,9 +439,9 @@ NV layout used by Z-Stack on CC2530:
 
 ### Pulse accounting
 
-- One confirmed pulse adds `Resolution` litres to the channel total and increments the pulse counter.
-- The Metering summation is recomputed as `litres × 1000` (rounded to the nearest millilitre).
-- When the total reaches `4 000 000 L`, the summation saturates at `0xFFFFFFFF` (`4 294 967 295` mL).
+- One confirmed pulse adds `round(Resolution × 1000)` millilitres to the channel's `uint48` millilitre sum (`waterMeter_*Summation`) and increments the pulse counter.
+- The `uint48` Metering summation is the primary stored value; `PresentValue` is derived from it as float32 litres.
+- The sum saturates only at the 48-bit limit (`0xFF FF FF FF FF FF` mL = `281 474 976.710655` m³), far above the register maximum `99 999.99` m³.
 
 ### Contact filtering
 
@@ -458,8 +459,9 @@ A contact that is **already closed at boot is not counted**. There was no observ
 
 ### NV persistence
 
-- Record IDs `0x0410` (A) and `0x0411` (B), magic `WATR`, version 1, record size 34 bytes, CRC16.
-- The newest valid sequence number wins; invalid CRC records are ignored.
+- NV v2 records: IDs `0x0413` (A2) and `0x0414` (B2), magic `WATR`, version 2, record size 40 bytes, CRC16 over the first 38 bytes. Each record stores both `uint48` millilitre sums, pulse counters and `Resolution` values.
+- Legacy v1 records: IDs `0x0410` (A1) and `0x0411` (B1), version 1, 34 bytes; read only for migration when no valid v2 record exists. They are not deleted and are ignored as soon as a valid v2 record exists.
+- The newest valid v2 sequence number wins (serial-number comparison); invalid length/version/CRC records are ignored. When only v1 exists, its legacy selection rule is used, the totals are converted to `uint48` millilitres and a v2 record is written immediately.
 - Save at most every 15 minutes, or after 30 pulses. Writes triggered by configuration or initial-reading changes are saved immediately.
 
 ### Sleep and polling
@@ -510,8 +512,8 @@ the ZHA cache until the next re-interview and is harmless.
 
 ## Limitations
 
-- Summation is stored as `uint32` millilitres internally, so it saturates at ≈ `4 294 967 L`; a configured total of `4 000 000 L` or more is clamped. This limit is intentional.
-- Totals are kept as 32-bit floats in litres: resolution is about 0.01 L at typical domestic values, coarser near the saturation limit.
+- Summation is stored as a little-endian `uint48` in millilitres (NV v2), so it saturates only at `281 474 976.710655` m³; there is no artificial 4 000 m³ limit.
+- `PresentValue` (Analog Input) is a float32 in litres: precision is about 0.01 L at domestic values and degrades to about 2–8 L above 16 777 m³ (about 8 L near 99 999.99 m³). Use Metering `CurrentSummationDelivered` for exact readings.
 - No `InstantaneousDemand`, tiers, or flow rate: the hardware only provides pulses.
 - No OTA firmware update; flashing is done over the debug interface.
 - The device is a Zigbee end device and requires a parent router/coordinator; it does not form a network.
